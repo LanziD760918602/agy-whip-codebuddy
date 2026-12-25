@@ -59,7 +59,8 @@ npm run deploy
 2. 删除目录 `%USERPROFILE%\.gemini\config\plugins\agy-whip-codebuddy`。
 3. 若使用了 Antigravity 管理的 `${PLUGIN_DATA}` 数据目录，可一并删除对应插件数据目录（不影响 `%USERPROFILE%\.codebuddy` 配置和 Codex 监工）。
 
-## 许可与致谢
+## 许可、致谢与免责声明
 
-- 本项目整体遵循 MIT License，见 [LICENSE](./LICENSE)。
-- 上游 `agy-whip-codex` 作者为 **kingrichsound**（`Copyright (c) 2026 kingrichsound`），其许可声明保留在 `LICENSE` 与 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+- **二次开发致谢**：本项目基于 **kingrichsound** 开发的开源项目 [kingrichsound/agy-whip-codex](https://github.com/kingrichsound/agy-whip-codex)（MIT License）进行二次开发与适配。衷心感谢原作者开源分享如此稳健优雅的工程架构，并以 MIT 协议允许社区进行二次开发与公开发布。
+- **开源协议**：本项目沿用 MIT License，见 [LICENSE](./LICENSE)（保留原作者 `Copyright (c) 2026 kingrichsound` 版权声明，并附衍生作者 `Copyright (c) 2026 LanziD`）；打包内联的第三方组件许可声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+- **非官方免责声明**：本项目为社区个人开源插件，与腾讯 CodeBuddy / WorkBuddy 及 Google Antigravity 官方无关。

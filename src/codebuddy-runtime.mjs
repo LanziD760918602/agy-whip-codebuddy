@@ -77,7 +77,7 @@ export async function runCodebuddyTurn(job, input, {
 
     const emitEvent = (type, text, immediate = false) => {
       if (settled) return;
-      if (typeof onEvent === "function") onEvent(job, type, text, immediate);
+      onEvent?.(job, type, text);
       onProgress?.(job, { immediate });
     };
 

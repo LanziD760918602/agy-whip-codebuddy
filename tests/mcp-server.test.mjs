@@ -253,4 +253,30 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   })));
   assert.equal(bRead.pins.some((p) => p.key === "api-contract"), true);
   assert.ok(bRead.messages.some((m) => m.body === "second note"));
+
+  // 7. Required absolute cwd guard: missing or relative cwd must be rejected without falling back to process.cwd().
+  assert.ok(Array.isArray(dispatchTool.inputSchema?.required) && dispatchTool.inputSchema.required.includes("cwd"));
+  let missingCwdRejected = false;
+  try {
+    const res = await client.callTool({
+      name: "codebuddy_dispatch",
+      arguments: { prompt: "missing cwd test", session_id: sid, wait_seconds: 0 },
+    });
+    missingCwdRejected = Boolean(res.isError);
+  } catch {
+    missingCwdRejected = true;
+  }
+  assert.equal(missingCwdRejected, true, "dispatch without cwd must be rejected");
+
+  let relativeCwdRejected = false;
+  try {
+    const res = await client.callTool({
+      name: "codebuddy_dispatch",
+      arguments: { prompt: "relative cwd test", session_id: sid, cwd: "./relative-subdir", wait_seconds: 0 },
+    });
+    relativeCwdRejected = Boolean(res.isError) && /absolute/i.test(textOf(res));
+  } catch (err) {
+    relativeCwdRejected = /absolute/i.test(String(err?.message || err));
+  }
+  assert.equal(relativeCwdRejected, true, "dispatch with relative cwd must be rejected");
 });

@@ -393,6 +393,11 @@ function textResult(text, isError = false) {
 }
 
 const PERMISSION_DOWNGRADE_NOTE = (mode) => `注意：请求的权限档位超出侧边栏权限上限，已强制降级为 ${mode}`;
+const REQUIRED_ABSOLUTE_CWD = z
+  .string()
+  .trim()
+  .min(1, "cwd is required")
+  .refine((value) => path.isAbsolute(value), "cwd must be an absolute path");
 
 const server = new McpServer({
   name: "codebuddy-overseer",
@@ -471,7 +476,9 @@ server.registerTool(
       agent_name: AGENT_NAME.optional().describe("Role name for this worker in the monitor and blackboard."),
       enable_board: z.boolean().optional().describe("Enable the conversation blackboard for this worker. Defaults to true."),
       worktree: z.boolean().optional().describe("Run writable jobs in a detached Git worktree created from HEAD."),
-      cwd: z.string().optional().describe("Working directory path for CodeBuddy (defaults to current process cwd)."),
+      cwd: REQUIRED_ABSOLUTE_CWD.describe(
+        "Required absolute working directory path for CodeBuddy. Default to the current Antigravity Active Workspace; under restricted modes (non-bypassPermissions), set an explicit target directory or split multi-directory tasks into separate jobs; under bypassPermissions, keep the current Antigravity Active Workspace."
+      ),
       permission_mode: PERMISSION_MODE_ENUM.optional().describe(
         "read-only (read/search + isolated blackboard MCP only, parallel-safe), acceptEdits (file edits auto-approved), auto (default, AI auto-approves regular prompts), bypassPermissions (skip regular approvals, CLI HIGH/CRITICAL guard retained; needs ceiling allowance). Capped by sidebar permission ceiling."
       ),
@@ -492,7 +499,7 @@ server.registerTool(
   async (args, extra) => {
     const sid = extractSessionId(args.session_id, extra);
     assertConversationScope(sid, extra);
-    const resolvedCwd = path.resolve(args.cwd || process.cwd());
+    const resolvedCwd = path.resolve(args.cwd);
     if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
       return textResult(`工作目录不存在或不是目录: ${resolvedCwd}`, true);
     }

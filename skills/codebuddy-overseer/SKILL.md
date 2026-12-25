@@ -29,8 +29,8 @@ explicitly requested CodeBuddy / WorkBuddy Code CLI.
 - `open_codebuddy_monitor`：打开或刷新侧边栏「CodeBuddy 监工」面板。入参 `session_id`、可选 `job_id`。
   - 首次准备派单前建议先调用一次 `open_codebuddy_monitor(session_id=<Conversation ID>)` 绑定侧边栏面板；用户想看实时进度时也调它。
 - `codebuddy_dispatch`：新起一个 CodeBuddy 任务。入参：
-  - `prompt`（必填，结构化任务书）、`session_id`（必填，当前 Conversation ID）
-  - `title`、`cwd`（工作目录绝对路径，默认进程 cwd）、`agent_name`（角色名）、`enable_board`（默认 true）
+  - `prompt`（必填，结构化任务书）、`session_id`（必填，当前 Conversation ID）、`cwd`（**必填绝对路径**，按下方「Workspace Selection Rules」传入，严禁省略或传相对路径）
+  - `title`、`agent_name`（角色名）、`enable_board`（默认 true）
   - `permission_mode`（4 档，省略时用侧边栏默认权限，并受侧边栏权限上限约束）：
     - `read-only`：只读审查/讨论（CLI `dontAsk` + `Read,Grep,Glob` + `--strict-mcp-config`）。带黑板时额外放行 `ToolSearch`/`DeferExecuteTool` 与黑板 MCP 工具，因此**只读 worker 也能读写黑板进行双向沟通**，同时隔绝本机其他带写能力的外部 MCP。
     - `acceptEdits`：自动放行文件编辑，无头 Bash 仍需审批（非必要不用）。
@@ -47,6 +47,17 @@ explicitly requested CodeBuddy / WorkBuddy Code CLI.
 - `codebuddy_abort(job_id, session_id, reason?)`：向后台 Runner 发送急停信号并杀掉 CodeBuddy 子进程树，`reason` 会保留在任务错误信息中。
 - `codebuddy_worktree_cleanup(job_id, session_id, force?)`：主代理合并并验证完成果后清理终态任务的独立 worktree。只有用户明确授权丢弃未提交改动时才传 `force: true`。
 - 黑板：`board_pin(session_id, key, title, content)` 发布共享契约；`board_read(session_id, since_seq?, limit?)` 读契约与消息；`board_post(session_id, body, type?, to?, from?)` 发消息（`type` 可取 `note|contract|question|blocker|handoff|review`）；`board_clear(...)` 清理。所有黑板调用都必须带当前 `session_id`。
+
+## Workspace Selection Rules（工作区选择与跨目录拆分规则）
+
+派单前先通过 `open_codebuddy_monitor(session_id=<Conversation ID>)` 确认当前默认权限与权限上限（判断本次有效权限是否为完全权限 `bypassPermissions`），再按以下 4 条规则选择 `cwd`：
+
+1. **规则 1｜默认同工作区（基础原则）**：`cwd` 为必填绝对路径，默认优先传入 `<user_information>` 中的当前 Antigravity 对话工作区（`Active Workspaces` / `Command Working Directory`），保持双方处于同一工作区。
+2. **规则 2｜单外部目标显式指定工作区（仅未开启完全权限时适用）**：在受限权限档（`read-only` / `acceptEdits` / `auto`）下，若任务明确只针对当前对话工作区之外的**单一特定目录**（例如独立配置目录或另一个项目目录），可在明确说明目标目录的前提下，将 `cwd` 设为该目标目录的绝对路径。
+3. **规则 3｜跨多目录拆单分派（仅未开启完全权限时适用）**：在受限权限档下（尤其 `read-only` 严格锁死在 `cwd` 内，即便 `--add-dir` 也无法跨目录读取），若一个需求同时涉及**多个不同目录/工作区**，不要硬塞进同一个 `cwd`：
+   - 默认在**当前同一个 Antigravity 主对话内**按目录边界拆分为多个独立的 CodeBuddy 派发任务（不同 `job_id` / `agent_name`，各自独立的 CLI 会话），分别传入各自对应的 `cwd`；
+   - 所有拆出的子任务共用当前 `session_id` 与**协作黑板**（`board_pin` 定契约、`board_post` 交接结果），最后由主代理统一整合验收（无需用户另开窗口；若需彻底隔离上下文也可由用户自行分对话执行）。
+4. **规则 4｜完全权限极简规则（开启 `bypassPermissions` 时适用）**：当本次任务以完全权限（`bypassPermissions`）执行时，**仅遵守规则 1**——`cwd` 固定保持为当前 Antigravity 对话所选工作区，无需为跨目录读写切换 `cwd` 或按目录拆单，直接让 CodeBuddy 凭绝对路径访问其他目标目录即可。（仅当明确需要对某个外部 Git 仓库开启 `worktree: true` 或在侧边栏采集该外部仓库的 `git diff` 时，才说明后切至该外部仓库根。）
 
 ## 并发写冲突规则
 
@@ -76,14 +87,14 @@ explicitly requested CodeBuddy / WorkBuddy Code CLI.
 ## Choose the Right Track
 
 ### Track A: Read-Only Code Review / Investigation（只读审查/排查）
-1. 明确 `cwd`、要查的文件、关注点和「严禁修改任何文件」的要求；多个独立排查点可用不同 `agent_name` 并行派发。
-2. 调 `codebuddy_dispatch` 传 `permission_mode: "read-only"`。只读任务不写文件，无需 `worktree`；开启黑板（默认）时只读 worker 仍可正常 `board_read` / `board_post`。
+1. 按「Workspace Selection Rules」确定绝对路径 `cwd`（单外部目录显式指定，跨多目录则拆单共用黑板）、要查的文件、关注点和「严禁修改任何文件」的要求；多个独立排查点可用不同 `agent_name` 并行派发。
+2. 调 `codebuddy_dispatch` 传 `permission_mode: "read-only"` 与绝对路径 `cwd`。只读任务不写文件，无需 `worktree`；开启黑板（默认）时只读 worker 仍可正常 `board_read` / `board_post`。
 3. 未完成时按上面「Wait for Completion」等待。
 4. 自己对照源码核实关键结论，向用户给出按优先级排序的简要总结。**用户没让修就停在这里，不要直接改文件。**
 
 ### Track B: Implementation / Refactoring / Bug Fixing（施工/修 Bug）
 1. **先读后派**：主代理先自己读相关代码，写清任务书（目标、范围/涉及文件、约束、验证命令）。
-2. **派单**：调 `codebuddy_dispatch`（`permission_mode` 省略即 `auto`），带清晰 `title` 和 `cwd`；多个写者并行时加 `worktree: true` 并 `board_pin` 契约。未完成时按上面流程后台等待。
+2. **派单**：按「Workspace Selection Rules」确定绝对路径 `cwd`，调 `codebuddy_dispatch`（`permission_mode` 省略即 `auto`），带清晰 `title` 和 `cwd`；多个写者并行时加 `worktree: true` 并 `board_pin` 契约。未完成时按上面流程后台等待。
 3. **独立验收**：绝不盲信 CodeBuddy 自报结果。主代理亲自审 `git diff` 和 `changed_files`（worktree 任务到返回的 `worktreePath` 里审，别漏掉 `??` 新文件）、读改动文件并亲自跑测试/构建/lint。
 4. **有限返工（Bounded Whip）**：发现问题用 `codebuddy_whip` 给出具体文件/行号、报错输出与验收标准；后台轮次继续用 wait-job 等待。
    - **止损线**：最多返工 **2–3 轮**（`whip_count <= 3`）。3 轮仍不过就停止抽鞭子，改由主代理自己接手修或向用户说明卡点。

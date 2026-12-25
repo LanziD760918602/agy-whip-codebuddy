@@ -40,7 +40,7 @@ function launchRunnerDetached(env, dataDir, jobId, whipCount, nonce) {
   return runNode([RUNNER, "--data-dir", dataDir, "--job", jobId, "--whip", String(whipCount), "--nonce", nonce, "--detach-launch"], env);
 }
 
-function seedRunningJob(store, { jobId, whipCount = 0, prompt, cwd, permissionMode = "auto" }) {
+function seedRunningJob(store, { jobId, whipCount = 0, prompt, cwd, permissionMode = "auto", worktree = false, enableBoard = false, maxTurns, autocompact }) {
   const nonce = `nonce_${crypto.randomBytes(4).toString("hex")}`;
   const now = new Date().toISOString();
   const cbSessionId = "cb_" + crypto.randomUUID();
@@ -49,7 +49,7 @@ function seedRunningJob(store, { jobId, whipCount = 0, prompt, cwd, permissionMo
       jobId,
       sessionId: "sess_" + jobId,
       agentName: "worker-" + jobId.slice(-2),
-      enableBoard: false,
+      enableBoard,
       title: "test " + jobId,
       cwd,
       status: "running",
@@ -58,7 +58,7 @@ function seedRunningJob(store, { jobId, whipCount = 0, prompt, cwd, permissionMo
       reasoningEffort: "",
       permissionMode,
       cbSessionId,
-      worktreeRequested: false,
+      worktreeRequested: worktree,
       launchNonce: nonce,
       launchDeadlineAt: new Date(Date.now() + 30_000).toISOString(),
       startedAt: now,
@@ -72,7 +72,9 @@ function seedRunningJob(store, { jobId, whipCount = 0, prompt, cwd, permissionMo
     return [];
   });
   store.writeTurnInput(jobId, whipCount, nonce, {
-    version: 1, jobId, whipCount, launchNonce: nonce, prompt, worktree: false, isWhip: whipCount > 0,
+    version: 1, jobId, whipCount, launchNonce: nonce, prompt, worktree, isWhip: whipCount > 0,
+    ...(maxTurns !== undefined ? { maxTurns } : {}),
+    ...(autocompact !== undefined ? { autocompact } : {}),
   });
   return { nonce, cbSessionId };
 }
@@ -169,7 +171,7 @@ test("runner classifies result.is_error=true as failed even when process exit co
   assert.equal(store.readCompletionSignal(jobId, 0)?.status, "failed");
 });
 
-test("runner aborts a hanging turn on abort signal and kills child tree", async (t) => {
+test("runner aborts a hanging turn on abort signal, kills child tree and preserves custom cancelReason", async (t) => {
   const dataDir = makeTempDir("cb-abort-data-");
   const cwd = makeTempDir("cb-abort-cwd-");
   t.after(() => {
@@ -191,7 +193,7 @@ test("runner aborts a hanging turn on abort signal and kills child tree", async 
   store.writeAbortSignal(jobId, 0, {
     ownerInstanceId: running.ownerInstanceId,
     sessionId: running.sessionId,
-    reason: "测试中止",
+    reason: "测试自定义急停原因",
     requestedAt: new Date().toISOString(),
   });
 
@@ -205,5 +207,75 @@ test("runner aborts a hanging turn on abort signal and kills child tree", async 
   assert.equal(exitCode, 0);
   const job = store.loadJobs().find((j) => j.jobId === jobId);
   assert.equal(job.status, "aborted");
-  assert.equal(job.error, "任务已被中止");
+  assert.equal(job.error, "测试自定义急停原因");
+});
+
+test("can_use_tool control_request is denied outside bypassPermissions, allowed in bypassPermissions, unknown subtype answered", async (t) => {
+  for (const mode of ["read-only", "acceptEdits", "auto", "bypassPermissions"]) {
+    const dataDir = makeTempDir(`cb-ctrl-${mode}-data-`);
+    const cwd = makeTempDir(`cb-ctrl-${mode}-cwd-`);
+    t.after(() => {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(cwd, { recursive: true, force: true });
+    });
+    const store = createJobStore({ dataDir, instanceId: `inst_test_${process.pid}` });
+    store.updateSettingsLocked((s) => { s.permissionCeiling = "bypassPermissions"; });
+    const jobId = `job_ctrl_${mode.replace(/[^a-z]/g, "")}`;
+    const { nonce } = seedRunningJob(store, { jobId, prompt: "CONTROL_REQUEST_PROBE", cwd, permissionMode: mode });
+
+    const res = await runNode([RUNNER, "--data-dir", dataDir, "--job", jobId, "--whip", "0", "--nonce", nonce], testEnv());
+    assert.equal(res.code, 0, res.stderr);
+    const job = store.loadJobs().find((j) => j.jobId === jobId);
+    assert.equal(job.status, "completed", JSON.stringify(job));
+    assert.equal(job.lastResponse, `can=${mode === "bypassPermissions" ? "allow" : "deny"} other=error`, job.lastResponse);
+    if (mode === "bypassPermissions") {
+      assert.ok(!job.deniedToolCount, "bypassPermissions should not increment deniedToolCount on allow");
+    } else {
+      assert.equal(job.deniedToolCount, 1);
+      assert.ok(job.events.some((e) => e.type === "tool" && e.text.includes("权限拦截")), JSON.stringify(job.events));
+    }
+  }
+});
+
+test("multi-block assistant text with same message.id is merged without overwrite and thinking events emitted", async (t) => {
+  const dataDir = makeTempDir("cb-blocks-data-");
+  const cwd = makeTempDir("cb-blocks-cwd-");
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  const store = createJobStore({ dataDir, instanceId: `inst_test_${process.pid}` });
+  const jobId = "job_blocks_1";
+  const { nonce } = seedRunningJob(store, { jobId, prompt: "MULTI_BLOCK_TEXT", cwd, maxTurns: 15, autocompact: "auto" });
+
+  const res = await runNode([RUNNER, "--data-dir", dataDir, "--job", jobId, "--whip", "0", "--nonce", nonce], testEnv());
+  assert.equal(res.code, 0, res.stderr);
+  const job = store.loadJobs().find((j) => j.jobId === jobId);
+  assert.equal(job.status, "completed");
+  assert.equal(job.lastResponse, "最终结果：三段齐全");
+  assert.ok(job.events.some((e) => e.type === "think"), "thinking block must emit a think event");
+  assert.equal(job.durationMs, 456);
+  assert.equal(job.tokenUsage.cache_creation_input_tokens, 6, "sanitizeJob must keep cache_creation_input_tokens");
+});
+
+test("wait-job timeout exit 2 includes latest running job heartbeat and event summary on stderr", async (t) => {
+  const dataDir = makeTempDir("cb-wait-timeout-data-");
+  const cwd = makeTempDir("cb-wait-timeout-cwd-");
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  const store = createJobStore({ dataDir, instanceId: `inst_test_${process.pid}` });
+  const jobId = "job_wait_timeout";
+  seedRunningJob(store, { jobId, prompt: "still working", cwd });
+  store.updateJobs((jobs) => {
+    const j = jobs.find((x) => x.jobId === jobId);
+    j.events.push({ ts: new Date().toISOString(), type: "think", text: "深度思考卡壳排查中" });
+    return [];
+  });
+
+  const res = await runNode([WAITER, "--data-dir", dataDir, "--job", jobId, "--whip", "0", "--timeout", "1"], testEnv(), 10_000);
+  assert.equal(res.code, 2);
+  assert.ok(res.stderr.includes("Timed out waiting for"), res.stderr);
+  assert.ok(res.stderr.includes("Running summary:") && res.stderr.includes("深度思考卡壳排查中"), res.stderr);
 });

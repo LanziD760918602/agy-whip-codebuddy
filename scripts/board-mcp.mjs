@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -31,7 +32,8 @@ function reply(value) {
 
 try {
   const { dataDir, sessionId, agentName, jobId } = launchOptions(process.argv.slice(2));
-  const server = new McpServer({ name: "codebuddy-overseer-board", version: "1.4.2" });
+  const version = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+  const server = new McpServer({ name: "codebuddy-overseer-board", version });
 
   server.registerTool("board_read", {
     description: "Read pinned contracts and messages from your conversation's blackboard. When paging, advance since_seq using the last returned message.",
@@ -62,6 +64,8 @@ try {
   });
 
   await server.connect(new StdioServerTransport());
+  process.stdin.on("end", () => process.exit(0));
+  process.stdin.on("close", () => process.exit(0));
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

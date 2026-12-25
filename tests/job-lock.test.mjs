@@ -5,8 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import {
   DEFAULT_SETTINGS,
+  PERMISSION_MODE_ENUM,
+  PERMISSION_MODE_RANK,
   createJobStore,
   findDirectWriteConflict,
+  sanitizeJob,
 } from "../src/job-store.mjs";
 
 function makeTempDir(t) {
@@ -21,7 +24,7 @@ function makeTempDir(t) {
   return dir;
 }
 
-test("DEFAULT_SETTINGS only has CodeBuddy permission/model fields", () => {
+test("DEFAULT_SETTINGS only has CodeBuddy permission/model fields and safe auto defaults", () => {
   assert.equal(DEFAULT_SETTINGS.model, "");
   assert.equal(DEFAULT_SETTINGS.reasoningEffort, "");
   assert.equal(DEFAULT_SETTINGS.permissionMode, "auto");
@@ -32,18 +35,40 @@ test("DEFAULT_SETTINGS only has CodeBuddy permission/model fields", () => {
   }
 });
 
-test("permission ceiling downgrades exceeding modes and persists sanitized settings", (t) => {
+test("4-level permission ladder ranks, enum and ceiling upgrades/downgrades work", (t) => {
+  assert.deepEqual(PERMISSION_MODE_RANK, { "read-only": 0, acceptEdits: 1, auto: 2, bypassPermissions: 3 });
+  for (const mode of ["read-only", "acceptEdits", "auto", "bypassPermissions"]) {
+    assert.equal(PERMISSION_MODE_ENUM.safeParse(mode).success, true);
+  }
+  for (const bad of ["danger-full-access", "workspace-write", "plan", "bypass", ""]) {
+    assert.equal(PERMISSION_MODE_ENUM.safeParse(bad).success, false, `must reject ${bad}`);
+  }
+
   const dir = makeTempDir(t);
   const store = createJobStore({ dataDir: dir, instanceId: "inst_test" });
-  assert.deepEqual(store.enforcePermissionCeiling("read-only"), { permissionMode: "read-only", downgraded: false });
-  assert.deepEqual(store.enforcePermissionCeiling("acceptEdits"), { permissionMode: "acceptEdits", downgraded: false });
-  assert.deepEqual(store.enforcePermissionCeiling("auto"), { permissionMode: "auto", downgraded: false });
+  for (const mode of ["read-only", "acceptEdits", "auto"]) {
+    assert.deepEqual(store.enforcePermissionCeiling(mode), { permissionMode: mode, downgraded: false });
+  }
+  // Default ceiling is auto: bypassPermissions must be downgraded.
+  assert.deepEqual(store.enforcePermissionCeiling("bypassPermissions"), { permissionMode: "auto", downgraded: true });
+
+  store.updateSettingsLocked((s) => {
+    s.permissionCeiling = "bypassPermissions";
+    s.model = "  deepseek-v4.1-flash  ";
+  });
+  for (const mode of ["read-only", "acceptEdits", "auto", "bypassPermissions"]) {
+    assert.deepEqual(store.enforcePermissionCeiling(mode), { permissionMode: mode, downgraded: false });
+  }
 
   store.updateSettingsLocked((s) => {
     s.permissionCeiling = "acceptEdits";
-    s.model = "  deepseek-v4.1-flash  ";
+    s.permissionMode = "bypassPermissions";
   });
+  assert.equal(store.loadSettingsStrict().permissionMode, "bypassPermissions");
+  assert.deepEqual(store.enforcePermissionCeiling("bypassPermissions"), { permissionMode: "acceptEdits", downgraded: true });
   assert.deepEqual(store.enforcePermissionCeiling("auto"), { permissionMode: "acceptEdits", downgraded: true });
+  assert.deepEqual(store.enforcePermissionCeiling("acceptEdits"), { permissionMode: "acceptEdits", downgraded: false });
+  assert.deepEqual(store.enforcePermissionCeiling("read-only"), { permissionMode: "read-only", downgraded: false });
 
   // illegal values must be sanitized back to safe defaults
   store.updateSettingsLocked((s) => {
@@ -56,6 +81,11 @@ test("permission ceiling downgrades exceeding modes and persists sanitized setti
   assert.equal(s.permissionMode, "auto");
   assert.equal(s.reasoningEffort, "");
   assert.equal(s.model, "deepseek-v4.1-flash");
+
+  const cleaned = sanitizeJob({ jobId: "cb_clean", permissionMode: "bypassPermissions", developerInstructions: "old", tokenUsage: { input_tokens: 1, cache_creation_input_tokens: 7 } });
+  assert.equal(cleaned.permissionMode, "bypassPermissions");
+  assert.equal(cleaned.developerInstructions, undefined);
+  assert.equal(cleaned.tokenUsage.cache_creation_input_tokens, 7);
 });
 
 test("findDirectWriteConflict blocks same-cwd non-worktree writes only", () => {
@@ -71,6 +101,7 @@ test("findDirectWriteConflict blocks same-cwd non-worktree writes only", () => {
 
   assert.equal(findDirectWriteConflict(jobs, { cwd, permissionMode: "auto", worktree: false })?.jobId, "cb_a");
   assert.equal(findDirectWriteConflict(jobs, { cwd: cwd + path.sep, permissionMode: "acceptEdits", worktree: false })?.jobId, "cb_a");
+  assert.equal(findDirectWriteConflict(jobs, { cwd, permissionMode: "bypassPermissions", worktree: false })?.jobId, "cb_a");
   assert.equal(findDirectWriteConflict(jobs, { cwd, permissionMode: "read-only", worktree: false }), null);
   assert.equal(findDirectWriteConflict(jobs, { cwd, permissionMode: "auto", worktree: true }), null);
   assert.equal(findDirectWriteConflict(jobs, { cwd: cwd + "-other", permissionMode: "auto", worktree: false }), null);
@@ -106,7 +137,7 @@ test("job store keeps cbSessionId/worktreeRequested/permissionMode across reload
       cwd,
       status: "running",
       whipCount: 0,
-      permissionMode: "auto",
+      permissionMode: "bypassPermissions",
       model: "",
       reasoningEffort: "",
       startedAt: new Date().toISOString(),
@@ -125,7 +156,7 @@ test("job store keeps cbSessionId/worktreeRequested/permissionMode across reload
   const reloaded = store.loadJobsStrict();
   assert.equal(reloaded.length, 1);
   assert.equal(reloaded[0].cbSessionId, "12345678-1234-1234-1234-123456789012");
-  assert.equal(reloaded[0].permissionMode, "auto");
+  assert.equal(reloaded[0].permissionMode, "bypassPermissions");
   assert.equal(reloaded[0].worktreeRequested, false);
 
   store.writeTurnInput("cb_persist", 0, "nonce123", { version: 1, jobId: "cb_persist", whipCount: 0, launchNonce: "nonce123", prompt: "hi" });
@@ -137,5 +168,5 @@ test("job store keeps cbSessionId/worktreeRequested/permissionMode across reload
   assert.equal(store.readAbortSignal("cb_persist", 0).reason, "stop");
 
   const summary = store.summarizeJob ? store.summarizeJob(reloaded[0]) : reloaded[0];
-  assert.equal(summary.permissionMode, "auto");
+  assert.equal(summary.permissionMode, "bypassPermissions");
 });

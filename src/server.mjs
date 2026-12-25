@@ -18,6 +18,7 @@ import {
   finishJobRecord, isPidAlive, ownerPid, sliceResponseText, snapshotResponses, summarizeJob,
 } from "./job-store.mjs";
 import { collectGitInfo, worktreeGit } from "./git-workspace.mjs";
+import { loadCodebuddyModelCatalog, getCachedModelCatalog } from "./codebuddy-models.mjs";
 import { formatJobWorkspace } from "./workspace.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -317,7 +318,14 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
     selectedJob,
     board: sessionId ? readBoard(DATA_DIR, sessionId) : null,
     boardAgentNames: [...new Set(sessionJobs.map((j) => j.agentName))],
+    modelCatalog: currentModelCatalog(),
   };
+}
+
+function currentModelCatalog() {
+  const catalog = getCachedModelCatalog();
+  if (catalog.source === "loading") void loadCodebuddyModelCatalog().catch(() => {});
+  return catalog;
 }
 
 function readMonitorHtml() {
@@ -354,8 +362,12 @@ function formatJobReplyForModel(job, extraNote = "") {
 
   if (job.status === "running") {
     const script = path.join(PLUGIN_ROOT, "scripts", "wait-job.mjs");
+    const startedMs = Date.parse(job.startedAt);
+    const elapsedSec = Number.isFinite(startedMs) ? Math.max(0, Math.round((Date.now() - startedMs) / 1000)) : 0;
+    const lastEv = Array.isArray(job.events) && job.events.length ? job.events[job.events.length - 1] : null;
+    const lastText = lastEv ? `，最新事件 [${lastEv.type}] ${String(lastEv.text || "").slice(0, 120)}` : "";
     lines.push(
-      "\n任务仍在后台执行。请用 run_command 异步运行以下命令（WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600），收到完成通知后调用一次 codebuddy_status。",
+      `\n任务仍在后台执行（已运行 ${elapsedSec}s${lastText}）。请用 run_command 异步运行以下命令（WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600），收到完成通知后调用一次 codebuddy_status。`,
       `node ${quoteWaitArg(script)} --data-dir ${quoteWaitArg(DATA_DIR)} --job ${quoteWaitArg(job.jobId)} --whip ${job.whipCount}`
     );
   } else if (job.status === "completed") {
@@ -364,6 +376,14 @@ function formatJobReplyForModel(job, extraNote = "") {
   } else {
     lines.push(`\nerror: ${job.error?.slice(0, 1200) || "任务未完成"}`);
     if (response) lines.push(`\n部分输出:\n${response}`);
+  }
+  if (job.status !== "running" && job.changedFiles?.length > 0) {
+    const entries = job.changedFiles.slice(0, 30).map((f) => {
+      const status = String(f.status || "").trim() || "M";
+      return `- [${status}${status === "??" ? " 新建未跟踪" : ""}] ${f.path}`;
+    });
+    const more = job.changedFiles.length > 30 ? `\n… 其余 ${job.changedFiles.length - 30} 个文件略` : "";
+    lines.push(`\nchanged_files (${job.changedFiles.length}):\n${entries.join("\n")}${more}`);
   }
   return lines.join("\n");
 }
@@ -453,12 +473,14 @@ server.registerTool(
       worktree: z.boolean().optional().describe("Run writable jobs in a detached Git worktree created from HEAD."),
       cwd: z.string().optional().describe("Working directory path for CodeBuddy (defaults to current process cwd)."),
       permission_mode: PERMISSION_MODE_ENUM.optional().describe(
-        "read-only (read/search only, parallel-safe), auto (default write mode, AI auto-approves prompts), acceptEdits (file edits auto-approved only). Capped by sidebar permission ceiling."
+        "read-only (read/search + isolated blackboard MCP only, parallel-safe), acceptEdits (file edits auto-approved), auto (default, AI auto-approves regular prompts), bypassPermissions (skip regular approvals, CLI HIGH/CRITICAL guard retained; needs ceiling allowance). Capped by sidebar permission ceiling."
       ),
       model: z.string().optional().describe("Optional one-off model override; omit to use saved default or CodeBuddy CLI default."),
       reasoning_effort: EFFORT_SCHEMA.optional().describe(
         "Optional one-off reasoning effort override (minimal|low|medium|high|xhigh|max or empty); omit to follow saved default."
       ),
+      max_turns: z.number().int().min(1).max(200).optional().describe("Optional max agent turns per CLI run (--max-turns, 1-200)."),
+      autocompact: z.string().trim().max(32).optional().describe("Optional autocompact threshold (--autocompact); omitted or 'auto' uses CLI default."),
       wait_seconds: z
         .number()
         .min(0)
@@ -526,6 +548,8 @@ server.registerTool(
       store.writeTurnInput(jobId, 0, launchNonce, {
         version: 1, jobId, whipCount: 0, launchNonce, prompt: args.prompt,
         worktree, isWhip: false,
+        ...(args.max_turns !== undefined ? { maxTurns: args.max_turns } : {}),
+        ...(args.autocompact !== undefined ? { autocompact: args.autocompact } : {}),
       });
       store.updateJobs((jobs) => {
         conflict = findDirectWriteConflict(jobs, {
@@ -567,6 +591,8 @@ server.registerTool(
       permission_mode: PERMISSION_MODE_ENUM.optional().describe("Optional permission mode for this rework turn (capped by ceiling)."),
       model: z.string().optional().describe("Optional model override for this rework turn."),
       reasoning_effort: EFFORT_SCHEMA.optional().describe("Optional effort override for this rework turn."),
+      max_turns: z.number().int().min(1).max(200).optional().describe("Optional max agent turns (--max-turns, 1-200)."),
+      autocompact: z.string().trim().max(32).optional().describe("Optional autocompact threshold (--autocompact); omitted or 'auto' uses CLI default."),
       wait_seconds: z.number().min(0).max(50).optional().describe("Max seconds to wait synchronously (default 25)."),
     },
   },
@@ -583,8 +609,12 @@ server.registerTool(
     let conflict;
     try {
       store.updateJobs((jobs) => {
-        const target = findScopedJob(jobs, args.job_id, sid);
-        if (!target || (target.enableBoard && target.sessionId !== sid)) return;
+        const target = jobs.find((j) => j.jobId === args.job_id);
+        if (!target) return;
+        if ((sid !== undefined && target.sessionId !== sid) || (target.enableBoard && target.sessionId !== sid)) {
+          rejection = textResult(`任务 ${args.job_id} 属于其他会话，请传入正确的 session_id`, true);
+          return;
+        }
         let message;
         if (!target.cbSessionId) {
           message = `任务 ${args.job_id} 尚无 CodeBuddy 会话 ID，无法续接返工。`;
@@ -629,6 +659,8 @@ server.registerTool(
         store.writeTurnInput(jobId, nextWhip, launchNonce, {
           version: 1, jobId, whipCount: nextWhip, launchNonce, prompt: args.prompt,
           worktree: false, isWhip: true,
+          ...(args.max_turns !== undefined ? { maxTurns: args.max_turns } : {}),
+          ...(args.autocompact !== undefined ? { autocompact: args.autocompact } : {}),
         });
         target.whipCount = nextWhip;
         target.status = "running";
@@ -962,6 +994,22 @@ server.registerTool(
 );
 
 server.registerTool(
+  "app_refresh_models",
+  {
+    title: "App Refresh Models",
+    description: "Force refresh CodeBuddy model catalog for the sidebar dropdown.",
+    inputSchema: { ...APP_SNAPSHOT_SELECTION },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const sid = appSessionId(args, extra);
+    await loadCodebuddyModelCatalog({ force: true });
+    const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
+    return { content: [{ type: "text", text: "models refreshed" }], structuredContent: snap };
+  }
+);
+
+server.registerTool(
   "app_update_settings",
   {
     title: "App Update Settings",
@@ -1087,7 +1135,10 @@ process.stdin.on("close", () => shutdown());
 
 try {
   const { unclaimed } = store.reconcileStaleJobs({ relaunchUnclaimed: true });
-  for (const job of unclaimed) launchRunner(job);
+  const now = Date.now();
+  for (const job of unclaimed) {
+    if (now - Date.parse(job.updatedAt || job.startedAt) > 3000) launchRunner(job);
+  }
 } catch (error) {
   process.emitWarning(`Startup job recovery failed (${error.code || error.name}): ${error.message}`);
 }
@@ -1096,6 +1147,7 @@ try {
 } catch (error) {
   process.emitWarning(`Startup turn input sweep failed (${error.code || error.name}).`);
 }
+void loadCodebuddyModelCatalog().catch(() => {});
 
 setInterval(() => {
   if (Date.now() < nextReconcileAt) return;

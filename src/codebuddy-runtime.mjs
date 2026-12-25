@@ -8,6 +8,7 @@ import { createLineSplitter, describeToolUse, extractToolResultInfo, resolveTurn
 
 const FORCE_KILL_AFTER_ABORT_MS = 15_000;
 const CLOSE_AFTER_RESULT_MS = 10_000;
+const THINK_EVENT_INTERVAL_MS = 3_000;
 
 // Handle used by the outer runner's pollAbort / shutdown to stop the current turn.
 export function createAbortControllerHandle(getChild, onCancelMark = () => {}) {
@@ -33,6 +34,21 @@ export function createAbortControllerHandle(getChild, onCancelMark = () => {}) {
   };
 }
 
+function extractUsageTokens(obj) {
+  const src = obj.usage && typeof obj.usage === "object" ? obj.usage : obj;
+  const out = {};
+  for (const [snake, camel] of [
+    ["input_tokens", "inputTokens"],
+    ["output_tokens", "outputTokens"],
+    ["cache_read_input_tokens", "cacheReadInputTokens"],
+    ["cache_creation_input_tokens", "cacheCreationInputTokens"],
+  ]) {
+    const value = Number(src[snake] ?? src[camel]);
+    if (Number.isFinite(value) && value >= 0) out[snake] = value;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 export async function runCodebuddyTurn(job, input, {
   dataDir,
   pluginRoot,
@@ -52,6 +68,8 @@ export async function runCodebuddyTurn(job, input, {
     permissionMode: job.permissionMode,
     model: job.model,
     reasoningEffort: job.reasoningEffort,
+    maxTurns: input.maxTurns,
+    autocompact: input.autocompact,
     enableBoard,
     agentName: job.agentName,
   }, {
@@ -67,7 +85,9 @@ export async function runCodebuddyTurn(job, input, {
     let stderrTail = "";
     let closeAfterResultTimer;
     let promptSent = false;
-    // Keyed by assistant message id so repeated cumulative blocks for one message don't duplicate text.
+    let lastThinkAt = 0;
+    let thinkStarted = false;
+    // Keyed by assistant message id; merges multiple text blocks for the same message without losing earlier text.
     const assistantTextById = new Map();
     const abortHandle = createAbortControllerHandle(() => child, (reason) => {
       if (settled) return;
@@ -81,6 +101,15 @@ export async function runCodebuddyTurn(job, input, {
       onProgress?.(job, { immediate });
     };
 
+    const writeControlResponse = (response) => {
+      if (child.exitCode != null || child.signalCode != null || !child.stdin.writable) return;
+      try {
+        child.stdin.write(JSON.stringify({ type: "control_response", response }) + "\n");
+      } catch {
+        // stdin closed; close handler will classify outcome.
+      }
+    };
+
     async function finishOnce() {
       if (settled) return;
       settled = true;
@@ -91,6 +120,7 @@ export async function runCodebuddyTurn(job, input, {
 
       const outcome = resolveTurnOutcome(resultObj, {
         cancelRequested: Boolean(job.cancelRequested || isCancelled()),
+        cancelReason: job.cancelReason,
         accumulatedText: [...assistantTextById.values()].filter(Boolean).join("\n\n"),
         stderrTail,
       });
@@ -98,13 +128,15 @@ export async function runCodebuddyTurn(job, input, {
       const gitInfo = await collectGitInfo(job.cwd, job.worktreeBase).catch(() => null);
       if (gitInfo) Object.assign(job, gitInfo);
       job.lastResponse = outcome.response || job.lastResponse || "";
-      job.durationMs = typeof resultObj?.duration_ms === "number" ? resultObj.duration_ms : undefined;
-      job.tokenUsage = resultObj?.usage && typeof resultObj.usage === "object" ? resultObj.usage : undefined;
+      job.durationMs = typeof resultObj?.duration_ms === "number" ? resultObj.duration_ms : job.durationMs;
+      if (resultObj?.usage && typeof resultObj.usage === "object") {
+        job.tokenUsage = { ...(job.tokenUsage || {}), ...resultObj.usage };
+      }
 
       const eventText = outcome.status === "completed"
         ? (job.whipCount > 0 ? `第 ${job.whipCount} 鞭返工完成，等待复查` : "任务执行完成，等待验收")
         : outcome.status === "aborted"
-          ? (job.cancelReason || outcome.error || "任务已被中止")
+          ? (outcome.error || job.cancelReason || "任务已被中止")
           : (outcome.error || "任务执行失败");
 
       try {
@@ -156,22 +188,50 @@ export async function runCodebuddyTurn(job, input, {
         return;
       }
 
+      if (obj.type === "system" && obj.subtype === "usage_update") {
+        const usage = extractUsageTokens(obj);
+        if (usage) {
+          job.tokenUsage = { ...(job.tokenUsage || {}), ...usage };
+          onProgress?.(job);
+        }
+        return;
+      }
+
       if (obj.type === "assistant") {
         const content = Array.isArray(obj.message?.content) ? obj.message.content : [];
         const msgId = obj.message?.id || `anon_${assistantTextById.size}`;
         const texts = content.filter((b) => b && b.type === "text" && typeof b.text === "string" && b.text.trim()).map((b) => b.text);
-        if (texts.length) {
-          assistantTextById.set(msgId, texts.join("\n\n"));
+        const next = texts.join("\n\n");
+        if (next) {
+          const prev = assistantTextById.get(msgId) || "";
+          let merged = next;
+          if (prev && !next.startsWith(prev)) {
+            merged = prev.includes(next) ? prev : `${prev}\n\n${next}`;
+          }
+          assistantTextById.set(msgId, merged);
           job.lastResponse = sliceTailSurrogateSafe([...assistantTextById.values()].join("\n\n"), MAX_STORED_TURN_RESPONSE_CHARS);
           onProgress?.(job);
         }
         for (const block of content) {
-          if (!block || block.type !== "tool_use") continue;
-          const desc = describeToolUse(block.name, block.input);
-          const isBoardPost = block.name === "DeferExecuteTool"
-            ? block.input?.toolName === "mcp__codebuddy_board__board_post"
-            : block.name === "mcp__codebuddy_board__board_post";
-          emitEvent(desc.type, isBoardPost ? `黑板留言 · ${desc.text}` : desc.text);
+          if (!block) continue;
+          if (block.type === "thinking") {
+            const thinkText = String(block.thinking || block.text || "").trim();
+            const now = Date.now();
+            if (!thinkStarted) {
+              thinkStarted = true;
+              lastThinkAt = now;
+              emitEvent("think", thinkText ? shorten(thinkText, 160) : "正在深度思考…");
+            } else if (thinkText && now - lastThinkAt >= THINK_EVENT_INTERVAL_MS) {
+              lastThinkAt = now;
+              emitEvent("think", shorten(thinkText, 160));
+            }
+          } else if (block.type === "tool_use") {
+            const desc = describeToolUse(block.name, block.input);
+            const isBoardPost = block.name === "DeferExecuteTool"
+              ? block.input?.toolName === "mcp__codebuddy_board__board_post"
+              : block.name === "mcp__codebuddy_board__board_post";
+            emitEvent(desc.type, isBoardPost ? `黑板留言 · ${desc.text}` : desc.text);
+          }
         }
         return;
       }
@@ -189,19 +249,31 @@ export async function runCodebuddyTurn(job, input, {
       }
 
       if (obj.type === "control_request") {
-        if (obj.request?.subtype === "can_use_tool" && child.exitCode == null) {
-          try {
-            child.stdin.write(JSON.stringify({
-              type: "control_response",
+        if (obj.request?.subtype === "can_use_tool") {
+          if (job.permissionMode === "bypassPermissions") {
+            writeControlResponse({
+              subtype: "success",
+              request_id: obj.request_id,
+              response: { behavior: "allow", updatedInput: obj.request?.input || {} },
+            });
+          } else {
+            writeControlResponse({
+              subtype: "success",
+              request_id: obj.request_id,
               response: {
-                subtype: "success",
-                request_id: obj.request_id,
-                response: { behavior: "allow", updatedInput: obj.request?.input || {} },
+                behavior: "deny",
+                message: `Headless mode (${job.permissionMode}) does not allow interactive tool approval.`,
               },
-            }) + "\n");
-          } catch {
-            // stdin closed; close handler will classify outcome.
+            });
+            job.deniedToolCount = (job.deniedToolCount || 0) + 1;
+            emitEvent("tool", `权限拦截（${job.permissionMode} 不允许交互审批）: ${shorten(obj.request?.tool_name || obj.request?.toolName || "tool", 120)}`);
           }
+        } else {
+          writeControlResponse({
+            subtype: "error",
+            request_id: obj.request_id,
+            error: "Unsupported control_request subtype in headless overseer",
+          });
         }
         return;
       }

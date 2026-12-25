@@ -93,4 +93,9 @@ test("resolveTurnOutcome classifies by result payload and never trusts zero exit
   const aborted = resolveTurnOutcome({ is_error: false, subtype: "success", result: "ignored" }, { cancelRequested: true });
   assert.equal(aborted.status, "aborted");
   assert.equal(aborted.eventType, "abort");
+  assert.equal(aborted.error, "任务已被中止");
+
+  const customAbort = resolveTurnOutcome(null, { cancelRequested: true, cancelReason: "用户要求立即收尾" });
+  assert.equal(customAbort.status, "aborted");
+  assert.equal(customAbort.error, "用户要求立即收尾");
 });

@@ -62,7 +62,7 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
     "open_codebuddy_monitor", "codebuddy_dispatch", "codebuddy_whip", "codebuddy_status",
     "codebuddy_trace", "codebuddy_abort", "codebuddy_worktree_cleanup",
     "board_read", "board_post", "board_pin", "board_clear",
-    "app_get_snapshot", "app_update_settings", "app_abort_job", "app_delete_job", "app_clear_history",
+    "app_get_snapshot", "app_update_settings", "app_refresh_models", "app_abort_job", "app_delete_job", "app_clear_history",
   ]) {
     assert.ok(names.has(expected), `missing tool ${expected}`);
   }
@@ -78,6 +78,11 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   assert.notDeepEqual(dispatchTool._meta?.ui?.visibility, ["app"]);
   const snapTool = tools.find((tool) => tool.name === "app_get_snapshot");
   assert.deepEqual(snapTool._meta?.ui?.visibility, ["app"]);
+  const refreshModelsTool = tools.find((tool) => tool.name === "app_refresh_models");
+  assert.deepEqual(refreshModelsTool._meta?.ui?.visibility, ["app"]);
+  assert.ok(dispatchTool.inputSchema.properties.max_turns && dispatchTool.inputSchema.properties.autocompact);
+  const permEnum = dispatchTool.inputSchema.properties.permission_mode.enum || dispatchTool.inputSchema.properties.permission_mode.anyOf;
+  assert.ok(JSON.stringify(permEnum).includes("bypassPermissions"));
 
   const resource = await client.readResource({ uri: "ui://codebuddy-overseer/monitor.html" });
   assert.equal(resource.contents[0].mimeType, "text/html;profile=mcp-app");
@@ -106,6 +111,35 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   assert.match(textOf(w1), /status: completed/);
   assert.match(textOf(w1), /whip_count: 1/);
   assert.match(textOf(w1), /whip reply for: please improve/);
+
+  // P2-1: whip with wrong session_id or omitted session_id on board-enabled job gives explicit mismatch error.
+  const wrongSid = await client.callTool({
+    name: "codebuddy_whip",
+    arguments: { job_id: jobId, session_id: "another-session", prompt: "should fail", wait_seconds: 0 },
+  });
+  assert.equal(wrongSid.isError, true);
+  assert.ok(textOf(wrongSid).includes(`任务 ${jobId} 属于其他会话，请传入正确的 session_id`), textOf(wrongSid));
+
+  const missingSid = await client.callTool({
+    name: "codebuddy_whip",
+    arguments: { job_id: jobId, prompt: "should also fail without session_id", wait_seconds: 0 },
+  });
+  assert.equal(missingSid.isError, true);
+  assert.ok(textOf(missingSid).includes("属于其他会话"), textOf(missingSid));
+
+  const missingJob = await client.callTool({
+    name: "codebuddy_whip",
+    arguments: { job_id: "cb_nonexistent_0000", session_id: sid, prompt: "x", wait_seconds: 0 },
+  });
+  assert.equal(missingJob.isError, true);
+  assert.match(textOf(missingJob), /未找到任务/);
+
+  // Model catalog: initial snapshot exposes modelCatalog, app_refresh_models forces reload from fake CLI --help.
+  const modelsRef = await client.callTool({ name: "app_refresh_models", arguments: { session_id: sid } });
+  assert.equal(modelsRef.isError, undefined, textOf(modelsRef));
+  const catalog = modelsRef.structuredContent?.modelCatalog;
+  assert.equal(catalog?.source, "codebuddy --help", JSON.stringify(catalog));
+  assert.deepEqual(catalog.models.map((m) => m.id), ["fake-official", "custom-local:fake-local"]);
 
   const trace = await client.callTool({
     name: "codebuddy_trace",
@@ -177,6 +211,26 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   assert.equal("quota" in snap.structuredContent, false);
   assert.equal("update" in snap.structuredContent, false);
   assert.equal("models" in snap.structuredContent, false);
+  assert.ok(snap.structuredContent.modelCatalog && Array.isArray(snap.structuredContent.modelCatalog.models));
+
+  // changed_files surfaced for model even without git diffStat (e.g. untracked-only files).
+  const fsStore = (await import("../src/job-store.mjs")).createJobStore({ dataDir, instanceId: `inst_test_${process.pid}` });
+  fsStore.updateJobs((jobs) => {
+    const target = jobs.find((j) => j.jobId === jobId);
+    target.changedFiles = [
+      { status: "??", path: "src/brand-new.ts", fileUri: "file:///tmp/brand-new.ts" },
+      { status: "M", path: "src/old.ts", fileUri: "file:///tmp/old.ts" },
+    ];
+    target.diffStat = "";
+    target.diffText = "";
+    return [];
+  });
+  const statusWithFiles = await client.callTool({
+    name: "codebuddy_status",
+    arguments: { job_id: jobId, session_id: sid },
+  });
+  assert.match(textOf(statusWithFiles), /changed_files \(2\):/);
+  assert.match(textOf(statusWithFiles), /\?\? 新建未跟踪\] src\/brand-new\.ts/);
 
   // 6. Board roundtrip
   await client.callTool({

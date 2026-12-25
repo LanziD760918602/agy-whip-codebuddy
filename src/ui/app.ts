@@ -6,7 +6,7 @@ import { setRichText } from "./markdown.ts";
 
 declare const __APP_VERSION__: string;
 
-type PermissionMode = "read-only" | "auto" | "acceptEdits";
+type PermissionMode = "read-only" | "acceptEdits" | "auto" | "bypassPermissions";
 
 interface Settings {
   model: string;
@@ -18,11 +18,13 @@ interface Settings {
   revision?: number;
 }
 
-const PERMISSION_MODES: PermissionMode[] = ["read-only", "auto", "acceptEdits"];
+const PERMISSION_MODES: PermissionMode[] = ["read-only", "acceptEdits", "auto", "bypassPermissions"];
+const PERMISSION_RANK: Record<PermissionMode, number> = { "read-only": 0, acceptEdits: 1, auto: 2, bypassPermissions: 3 };
 const PERMISSION_MODE_LABELS: Record<PermissionMode, string> = {
   "read-only": "只读",
-  auto: "自动施工",
-  acceptEdits: "编辑放行",
+  acceptEdits: "编辑放行 acceptEdits",
+  auto: "自动施工 auto",
+  bypassPermissions: "完全权限 bypassPermissions",
 };
 function safePermissionMode(value: unknown): PermissionMode {
   return PERMISSION_MODES.includes(value as PermissionMode) ? (value as PermissionMode) : "auto";
@@ -100,6 +102,23 @@ interface JobDetail extends JobSummary {
   diffText?: string;
   changedFiles?: ChangedFile[];
   isLiveWorktreeDiff?: boolean;
+  durationMs?: number;
+  deniedToolCount?: number;
+}
+
+interface ModelCatalogItem {
+  id: string;
+  name: string;
+  custom: boolean;
+  contextWindow?: number;
+  defaultEffort?: string;
+}
+
+interface ModelCatalog {
+  source: string;
+  fetchedAt?: string;
+  models: ModelCatalogItem[];
+  error?: string;
 }
 
 type BoardMessageType = "note" | "contract" | "question" | "blocker" | "handoff" | "review";
@@ -131,6 +150,7 @@ interface Snapshot {
   selectedJob?: JobDetail | null;
   board: BoardData | null;
   boardAgentNames: string[];
+  modelCatalog?: ModelCatalog;
 }
 
 const ALLOWED_STATUS_CLASS = new Set<JobStatus>(["running", "completed", "failed", "aborted"]);
@@ -174,7 +194,6 @@ function applyHostTheme(ctx?: {
 
 let currentSnapshot: Snapshot | null = null;
 let boundSessionId: string | null = null;
-let hostSessionId: string | null = null;
 let requestedSessionId: string | null = null;
 let sessionDirectory: SessionSummary[] = [];
 let renderedSessionOptions = "";
@@ -187,7 +206,7 @@ type DetailTab = "events" | "response" | "diff" | "prompts";
 let activeTab: DetailTab = "events";
 let renderedPrompts: RenderedTurns | null = null;
 let renderedResponses: RenderedTurns | null = null;
-let renderedDiff: { prefix: string; text?: string; stat?: string } | null = null;
+let renderedDiff: { prefix: string; text?: string; stat?: string; hasFiles: boolean } | null = null;
 let renderedBoardSignature: string | null = null;
 let promptScrollTop = 0;
 let responseScrollTop = 0;
@@ -196,7 +215,6 @@ let diffScrollLeft = 0;
 let settingsCollapsed = false;
 let settingsRevision = 0;
 let savedRevision = 0;
-let confirmedSettingsRevision = -1;
 let confirmedMarkdownRevision = -1;
 let confirmedMarkdown = true;
 let markdownMutationInFlight: boolean | null = null;
@@ -244,6 +262,13 @@ const el = {
   settingsSummary: document.getElementById("settings-summary")!,
   settingsBody: document.getElementById("settings-body")!,
   inputModel: document.getElementById("input-model") as HTMLInputElement,
+  modelPicker: document.getElementById("model-picker")!,
+  btnRefreshModels: document.getElementById("btn-refresh-models") as HTMLButtonElement,
+  modelTrigger: document.getElementById("model-trigger") as HTMLButtonElement,
+  modelTriggerText: document.getElementById("model-trigger-text")!,
+  modelDropdown: document.getElementById("model-dropdown")!,
+  modelSearch: document.getElementById("model-search") as HTMLInputElement,
+  modelList: document.getElementById("model-list")!,
   effortSelect: document.getElementById("effort-select") as HTMLSelectElement,
   permissionModeSelect: document.getElementById("permission-mode-select") as HTMLSelectElement,
   permissionCeilingSelect: document.getElementById("permission-ceiling-select") as HTMLSelectElement,
@@ -254,6 +279,8 @@ const el = {
   jobsList: document.getElementById("jobs-list")!,
   detailCard: document.getElementById("detail-card")!,
   detailTitle: document.getElementById("detail-title")!,
+  detailPermBadge: document.getElementById("detail-perm-badge")!,
+  detailDeniedBadge: document.getElementById("detail-denied-badge")!,
   detailMeta: document.getElementById("detail-meta")!,
   detailWorkspace: document.getElementById("detail-workspace") as HTMLButtonElement,
   workspaceMode: document.getElementById("workspace-mode")!,
@@ -344,14 +371,93 @@ function setButtonList(node: HTMLElement, html: string, key: string): boolean {
   return true;
 }
 
+function shortModelName(id: string): string {
+  return id.replace(/^custom-local:/, "");
+}
+
 function syncSettingsUi() {
-  if (document.activeElement !== el.inputModel) el.inputModel.value = draftSettings.model;
+  el.inputModel.value = draftSettings.model;
+  const triggerText = draftSettings.model ? shortModelName(draftSettings.model) : "跟随 CLI 默认";
+  el.modelTriggerText.textContent = triggerText;
+  el.modelTrigger.title = draftSettings.model || "跟随 CodeBuddy CLI 默认模型";
   if (document.activeElement !== el.effortSelect) el.effortSelect.value = draftSettings.reasoningEffort;
   el.permissionModeSelect.value = draftSettings.permissionMode;
   el.permissionCeilingSelect.value = draftSettings.permissionCeiling;
   const summaryText = `${draftSettings.model || "默认模型"} · ${draftSettings.reasoningEffort || "默认强度"} · ${permissionModeLabel(draftSettings.permissionMode)}`;
   el.settingsSummary.textContent = summaryText;
   el.settingsSummary.title = summaryText;
+  renderModelList();
+}
+
+function modelMetaHtml(model: ModelCatalogItem): string {
+  const parts: string[] = [];
+  if (model.contextWindow && model.contextWindow > 0) parts.push(`${Math.round(model.contextWindow / 1000)}k`);
+  if (model.defaultEffort) parts.push(model.defaultEffort);
+  return parts.map((part) => `<span>${escapeHtml(part)}</span>`).join("");
+}
+
+function renderModelList() {
+  if (el.modelDropdown.hidden) return;
+  const catalog = currentSnapshot?.modelCatalog;
+  const models = Array.isArray(catalog?.models) ? catalog.models : [];
+  const selected = draftSettings.model;
+  const query = el.modelSearch.value;
+  const needle = query.trim().toLowerCase();
+
+  const matches = (m: ModelCatalogItem) =>
+    !needle || m.id.toLowerCase().includes(needle) || shortModelName(m.id).toLowerCase().includes(needle) || String(m.name || "").toLowerCase().includes(needle);
+
+  const official = models.filter((m) => !m.custom && matches(m)).map((m) => ({ ...m, label: m.name || m.id }));
+  const local = models.filter((m) => m.custom && matches(m)).map((m) => ({ ...m, label: m.name || shortModelName(m.id) }));
+  if (selected && !models.some((m) => m.id === selected)) {
+    const savedItem: ModelCatalogItem & { label: string } = {
+      id: selected, name: `${shortModelName(selected)}（不在列表）`, custom: selected.startsWith("custom-local:"), label: `${shortModelName(selected)}（不在列表）`,
+    };
+    if (matches(savedItem)) (savedItem.custom ? local : official).unshift(savedItem);
+  }
+
+  const q = query.trim();
+  const lowerQ = q.toLowerCase();
+  const exact = Boolean(q) && models.some((m) =>
+    m.id.toLowerCase() === lowerQ || shortModelName(m.id).toLowerCase() === lowerQ || String(m.name || "").toLowerCase() === lowerQ);
+
+  const renderGroup = (title: string, items: Array<ModelCatalogItem & { label: string }>) => {
+    if (!items.length) return "";
+    const rows = items.map((m) => `
+      <button type="button" class="model-option" role="option" data-model-id="${escapeHtml(m.id)}" data-selected="${m.id === selected}" aria-selected="${m.id === selected}" title="${escapeHtml(m.id)}">
+        <span class="model-option-name">${escapeHtml(m.label)}</span>
+        <span class="model-meta">${modelMetaHtml(m)}</span>
+      </button>`).join("");
+    return `<div class="model-group-label">${escapeHtml(title)}</div>${rows}`;
+  };
+
+  const defaultRow = !needle
+    ? `<button type="button" class="model-option" role="option" data-model-id="" data-selected="${selected === ""}" aria-selected="${selected === ""}">
+        <span class="model-option-name">跟随 CLI 默认</span>
+      </button>`
+    : "";
+  const customRow = q && !exact
+    ? `<button type="button" class="model-option model-custom-pick" data-custom-model="${escapeHtml(q)}">使用自定义模型：<code>${escapeHtml(q)}</code></button>`
+    : "";
+  const body = defaultRow + renderGroup("官方模型", official) + renderGroup("本地自定义模型", local) + customRow;
+  const html = body || `<div class="diff-empty">${catalog?.source === "unavailable" ? "模型列表读取失败，可点击「刷新模型」重试或直接输入自定义模型 ID。" : "模型列表尚未就绪，可点击「刷新模型」或输入自定义模型 ID。"}</div>`;
+  setButtonList(el.modelList, html, "data-model-id");
+}
+
+function closeModelDropdown(restoreFocus = false) {
+  if (el.modelDropdown.hidden) return;
+  el.modelDropdown.hidden = true;
+  el.modelTrigger.setAttribute("aria-expanded", "false");
+  el.modelSearch.value = "";
+  if (restoreFocus) el.modelTrigger.focus({ preventScroll: true });
+}
+
+function pickModel(value: string) {
+  draftSettings.model = value.trim().slice(0, 120);
+  settingsRevision += 1;
+  closeModelDropdown(false);
+  syncSettingsUi();
+  el.modelTrigger.focus({ preventScroll: true });
 }
 
 function markdownEnabled(): boolean {
@@ -606,7 +712,6 @@ function renderSnapshot(snap: Snapshot) {
     el.engineDot.classList.add("error");
     el.engineText.textContent = "异常";
   } else {
-    if (snap.engine.state === "ready") el.engineDot.classList.add("ready");
     el.engineText.textContent = "待命";
   }
 
@@ -660,7 +765,7 @@ function renderSnapshot(snap: Snapshot) {
           <div class="badges">
             <span class="badge board-role">${escapeHtml(j.agentName)}</span>
             <span class="badge meta">${escapeHtml(j.modelUsed || j.model || "默认模型")}${j.reasoningEffort ? " · " + escapeHtml(j.reasoningEffort) : ""}</span>
-            <span class="badge meta">${escapeHtml(permissionModeLabel(j.permissionMode))}</span>
+            <span class="badge ${j.permissionMode === "bypassPermissions" ? "warn" : "meta"}">${escapeHtml(permissionModeLabel(j.permissionMode))}</span>
             ${workspaceBadge(j.workspace)}
             ${whipBadge}
             <span class="badge meta">${escapeHtml(dur)}</span>
@@ -699,7 +804,14 @@ function renderSnapshot(snap: Snapshot) {
   el.detailCard.style.display = "flex";
   el.detailTitle.textContent = detail.title;
   const detailModel = detail.modelUsed || detail.model || "默认模型";
-  el.detailMeta.textContent = `${detail.agentName} · ${statusLabel(detailStatus)} · ${permissionModeLabel(detail.permissionMode)} · ${detailModel} · ${fmtDuration(detail.startedAt, detail.finishedAt)}`;
+  const durText = typeof detail.durationMs === "number" && Number.isFinite(detail.durationMs)
+    ? `${(detail.durationMs / 1000).toFixed(1)}s`
+    : fmtDuration(detail.startedAt, detail.finishedAt);
+  const deniedCount = detail.deniedToolCount || 0;
+  el.detailPermBadge.hidden = detail.permissionMode !== "bypassPermissions";
+  el.detailDeniedBadge.hidden = deniedCount <= 0;
+  if (deniedCount > 0) el.detailDeniedBadge.textContent = `被拒 ${deniedCount} 次`;
+  el.detailMeta.textContent = `${detail.agentName} · ${statusLabel(detailStatus)} · ${permissionModeLabel(detail.permissionMode)} · ${detailModel} · 耗时 ${durText}`;
   el.detailThread.textContent = detail.threadId ? detail.threadId.slice(0, 14) : detail.jobId;
   renderDetailWorkspace(detail.workspace, switchedJob);
 
@@ -777,8 +889,9 @@ function resetDetailContent() {
 function renderJobDiff(detail: JobDetail) {
   const prefix = detail.isLiveWorktreeDiff ? `${LIVE_DIFF_HEADER}\n` : "";
   const { diffText: text, diffStat: stat } = detail;
-  if (renderedDiff?.prefix === prefix && renderedDiff.text === text && renderedDiff.stat === stat) return;
-  renderedDiff = { prefix, text, stat };
+  const hasFiles = Boolean(detail.changedFiles?.length);
+  if (renderedDiff?.prefix === prefix && renderedDiff.text === text && renderedDiff.stat === stat && renderedDiff.hasFiles === hasFiles) return;
+  renderedDiff = { prefix, text, stat, hasFiles };
   const visible = activeView === "jobs" && !el.tabDiff.hidden;
   if (visible) {
     diffScrollTop = el.diffContent.scrollTop;
@@ -788,7 +901,9 @@ function renderJobDiff(detail: JobDetail) {
   el.diffNotice.hidden = !(diff?.startsWith(DIFF_TRUNCATION_PREFIX) || diff?.includes(`\n${DIFF_TRUNCATION_PREFIX}`));
   el.diffContent.innerHTML = diff
     ? `<div class="diff-lines">${renderDiff(prefix + diff)}</div>`
-    : '<div class="diff-empty">（当前工作目录暂无 git diff 改动，或非 git 仓库）</div>';
+    : hasFiles
+      ? '<div class="diff-empty">仅检测到新建未跟踪文件（未纳入 git diff），请点击上方文件胶囊打开查看</div>'
+      : '<div class="diff-empty">（当前工作目录暂无 git diff 改动，或非 git 仓库）</div>';
   if (visible) el.diffContent.scrollTo(diffScrollLeft, diffScrollTop);
 }
 
@@ -938,11 +1053,6 @@ function resetScopeView() {
   updateScopeUi();
 }
 
-function setHostSessionId(sessionId: string) {
-  if (hostSessionId === sessionId) return;
-  hostSessionId = sessionId;
-}
-
 function resetSessionBinding(sessionId: string | null, jobId: string | null = null, scope: "session" | "all" = "session") {
   beginViewRequest();
   boundSessionId = sessionId;
@@ -1043,7 +1153,6 @@ async function fetchSnapshot(refreshGit = false) {
     // An unbound request can resolve to a session when the host supplies conversation metadata.
     if (!boundSessionId && snap.activeSessionId &&
         (!requestedSessionId || snap.activeSessionId === requestedSessionId)) {
-      setHostSessionId(snap.activeSessionId);
       resetSessionBinding(snap.activeSessionId);
       void fetchSnapshot(false);
       return;
@@ -1136,10 +1245,69 @@ el.settingsToggle.addEventListener("click", () => {
   el.settingsToggle.setAttribute("aria-expanded", String(!settingsCollapsed));
 });
 
-el.inputModel.addEventListener("input", () => {
-  draftSettings.model = el.inputModel.value;
-  settingsRevision += 1;
-  syncSettingsUi();
+el.modelTrigger.addEventListener("click", () => {
+  if (!el.modelDropdown.hidden) {
+    closeModelDropdown(false);
+    return;
+  }
+  el.modelDropdown.hidden = false;
+  el.modelTrigger.setAttribute("aria-expanded", "true");
+  el.modelSearch.value = "";
+  renderModelList();
+  el.modelSearch.focus();
+});
+
+el.modelSearch.addEventListener("input", () => renderModelList());
+
+el.modelDropdown.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeModelDropdown(true);
+  } else if (event.key === "Enter" && event.target === el.modelSearch) {
+    event.preventDefault();
+    const first = el.modelList.querySelector<HTMLButtonElement>("button[data-model-id], button[data-custom-model]");
+    first?.click();
+  }
+});
+
+el.modelList.addEventListener("click", (event) => {
+  const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("button");
+  if (!btn || !el.modelList.contains(btn)) return;
+  if (btn.dataset.customModel !== undefined) pickModel(btn.dataset.customModel);
+  else if (btn.dataset.modelId !== undefined) pickModel(btn.dataset.modelId);
+});
+
+document.addEventListener("click", (event) => {
+  if (!el.modelDropdown.hidden && event.target instanceof Node && !el.modelPicker.contains(event.target)) {
+    closeModelDropdown(false);
+  }
+});
+
+el.btnRefreshModels.addEventListener("click", async () => {
+  el.btnRefreshModels.disabled = true;
+  el.btnRefreshModels.classList.add("busy");
+  try {
+    const res = await mutateSnapshot("app_refresh_models", {
+      ...scopeArgs(),
+      ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
+    });
+    if (!res) return;
+    if (res.isError) {
+      showToast(el.saveToast, res.content?.[0]?.text || "模型刷新失败", true);
+    } else {
+      const catalog = res.structuredContent?.modelCatalog;
+      if (catalog?.source === "unavailable") {
+        showToast(el.saveToast, `模型列表读取失败：${catalog.error || "可直接输入自定义模型 ID"}`, true);
+      } else {
+        showToast(el.saveToast, `已刷新 ${catalog?.models?.length ?? 0} 个模型`);
+      }
+    }
+  } catch (e) {
+    showToast(el.saveToast, `模型刷新失败: ${String(e)}`, true);
+  } finally {
+    el.btnRefreshModels.disabled = false;
+    el.btnRefreshModels.classList.remove("busy");
+  }
 });
 
 el.effortSelect.addEventListener("change", () => {
@@ -1150,18 +1318,24 @@ el.effortSelect.addEventListener("change", () => {
 
 el.permissionModeSelect.addEventListener("change", () => {
   draftSettings.permissionMode = safePermissionMode(el.permissionModeSelect.value);
+  if (PERMISSION_RANK[draftSettings.permissionMode] > PERMISSION_RANK[draftSettings.permissionCeiling]) {
+    showToast(el.saveToast, `默认权限高于最高权限上限（${permissionModeLabel(draftSettings.permissionCeiling)}），派单时将被降级`);
+  }
   settingsRevision += 1;
   syncSettingsUi();
 });
 
 el.permissionCeilingSelect.addEventListener("change", () => {
   draftSettings.permissionCeiling = safePermissionMode(el.permissionCeilingSelect.value);
+  const clamped = PERMISSION_RANK[draftSettings.permissionMode] > PERMISSION_RANK[draftSettings.permissionCeiling];
+  if (clamped) draftSettings.permissionMode = draftSettings.permissionCeiling;
   settingsRevision += 1;
   syncSettingsUi();
+  if (clamped) showToast(el.saveToast, "默认权限已同步钳位到最高权限上限");
 });
 
 el.btnSaveSettings.addEventListener("click", async () => {
-  const model = el.inputModel.value.trim();
+  const model = draftSettings.model.trim();
   const savingRevision = settingsRevision;
   el.btnSaveSettings.disabled = true;
   try {
@@ -1393,7 +1567,6 @@ el.btnSendWhip.addEventListener("click", async () => {
 app.ontoolinput = ({ arguments: args }) => {
   const sid = typeof args?.session_id === "string" && args.session_id.trim() ? args.session_id : null;
   requestedSessionId = sid;
-  if (sid) setHostSessionId(sid);
   if (sid && sid !== boundSessionId) {
     resetSessionBinding(null);
   }
@@ -1408,7 +1581,6 @@ app.ontoolresult = (result) => {
 
   const sid = sc.activeSessionId;
   if (requestedSessionId && sid !== requestedSessionId) return;
-  if (sid) setHostSessionId(sid);
   const bindsSession = sid && sid !== boundSessionId;
   if (bindsSession) {
     resetSessionBinding(sid, sc.selectedJob?.jobId);

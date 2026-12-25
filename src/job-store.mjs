@@ -18,7 +18,6 @@ const DIFF_TRUNCATION_MARKER = "\n\n... [diff 已截断，超过 40000 字符]";
 const HISTORY_RESPONSE_TRUNCATION = "\n\n…（该轮历史回复已截断）";
 const LATEST_RESPONSE_TRUNCATION = "\n\n…（该轮回复已截断）";
 const SNAPSHOT_RESPONSE_TRUNCATION = "\n\n…（超出侧边栏快照体积上限，已截断）";
-const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_SETTINGS = {
   model: "",
   reasoningEffort: "",
@@ -36,17 +35,19 @@ const EFFORT_SCHEMA = z
 const REQUIRED_SESSION_ID = z.string().refine((value) => Boolean(value.trim()), "session_id is required");
 const SESSION_ID_SCHEMA = REQUIRED_SESSION_ID.optional();
 const AGENT_NAME = z.string().trim().min(1).max(64).regex(/^[^\u0000-\u001f\u007f]+$/);
-const PERMISSION_MODE_ENUM = z.enum(["read-only", "auto", "acceptEdits"]);
+const PERMISSION_MODE_ENUM = z.enum(["read-only", "acceptEdits", "auto", "bypassPermissions"]);
 const VALID_STATUSES = new Set(["running", "completed", "failed", "aborted"]);
 const PERMISSION_MODE_LABELS = {
   "read-only": "只读",
-  auto: "自动施工 auto",
   acceptEdits: "编辑放行 acceptEdits",
+  auto: "自动施工 auto",
+  bypassPermissions: "完全权限 bypassPermissions",
 };
 const PERMISSION_MODE_RANK = {
   "read-only": 0,
   acceptEdits: 1,
   auto: 2,
+  bypassPermissions: 3,
 };
 const LAUNCH_CLAIM_DEADLINE_MS = 30_000;
 const RUNNER_HEARTBEAT_STALE_MS = 120_000;
@@ -229,7 +230,6 @@ function sanitizeJob(raw) {
     sessionId: typeof raw.sessionId === "string" && raw.sessionId.trim() ? raw.sessionId : undefined,
     agentName: AGENT_NAME.safeParse(raw.agentName).data ?? defaultAgentName(raw.jobId),
     enableBoard: raw.enableBoard === true && typeof raw.sessionId === "string" && Boolean(raw.sessionId.trim()),
-    developerInstructions: typeof raw.developerInstructions === "string" ? raw.developerInstructions : undefined,
     worktreePath: typeof raw.worktreePath === "string" ? raw.worktreePath : undefined,
     originRepoRoot: typeof raw.originRepoRoot === "string" ? raw.originRepoRoot : undefined,
     worktreeBase: typeof raw.worktreeBase === "string" ? raw.worktreeBase : undefined,
@@ -260,6 +260,7 @@ function sanitizeJob(raw) {
           input_tokens: Number(raw.tokenUsage.input_tokens) || 0,
           output_tokens: Number(raw.tokenUsage.output_tokens) || 0,
           cache_read_input_tokens: Number(raw.tokenUsage.cache_read_input_tokens) || 0,
+          cache_creation_input_tokens: Number(raw.tokenUsage.cache_creation_input_tokens) || 0,
         }
       : undefined,
     startedAt: typeof raw.startedAt === "string" ? raw.startedAt : new Date().toISOString(),
@@ -439,9 +440,6 @@ function finishJobRecord(job, status, error, eventType, eventText) {
   job.responses = job.responses.slice(-MAX_RESPONSES_PER_JOB);
   job.activeTurnId = undefined;
   job.cancelRequested = false;
-  delete job._turnStreamText;
-  delete job._finalAgentMessages;
-  delete job._turnError;
   addJobEvent(job, eventType, eventText);
   return job;
 }
@@ -1003,7 +1001,7 @@ export {
   MAX_HISTORY_JOBS, MAX_EVENTS_PER_JOB, MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, MAX_RESPONSES_PER_JOB,
   MAX_STORED_TURN_RESPONSE_CHARS, MAX_LATEST_RESPONSE_CHARS, MAX_SNAPSHOT_RESPONSES_BYTES, MAX_STORED_RESPONSE_CHARS,
   MAX_MODEL_RESPONSE_CHARS, MAX_DIFF_CHARS, DIFF_TRUNCATION_MARKER, HISTORY_RESPONSE_TRUNCATION,
-  LATEST_RESPONSE_TRUNCATION, SNAPSHOT_RESPONSE_TRUNCATION, MAX_LINE_BYTES, DEFAULT_SETTINGS,
+  LATEST_RESPONSE_TRUNCATION, SNAPSHOT_RESPONSE_TRUNCATION, DEFAULT_SETTINGS,
   EFFORT_SCHEMA, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA, AGENT_NAME,
   PERMISSION_MODE_ENUM, PERMISSION_MODE_LABELS, PERMISSION_MODE_RANK, VALID_STATUSES,
   LAUNCH_CLAIM_DEADLINE_MS, RUNNER_HEARTBEAT_STALE_MS,

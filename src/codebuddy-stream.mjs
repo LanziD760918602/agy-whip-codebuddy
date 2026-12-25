@@ -110,10 +110,11 @@ export function extractToolResultInfo(userEvent) {
   return out;
 }
 
-export function resolveTurnOutcome(resultObj, { cancelRequested = false, accumulatedText = "", stderrTail = "" } = {}) {
+export function resolveTurnOutcome(resultObj, { cancelRequested = false, cancelReason = "", accumulatedText = "", stderrTail = "" } = {}) {
   const cappedAccum = sliceTailSurrogateSafe(accumulatedText, 32000);
   if (cancelRequested) {
-    return { status: "aborted", error: "任务已被中止", response: cappedAccum, eventType: "abort" };
+    const reason = (typeof cancelReason === "string" && cancelReason.trim()) || "任务已被中止";
+    return { status: "aborted", error: reason, response: cappedAccum, eventType: "abort" };
   }
   if (!resultObj) {
     const msg = shorten(stderrTail || "CodeBuddy 子进程未返回 result 事件就退出了", 1200);

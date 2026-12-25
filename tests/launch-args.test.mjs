@@ -31,20 +31,41 @@ function valueAfter(args, flag) {
   return args[i + 1];
 }
 
-test("read-only maps to dontAsk + Read,Grep,Glob and never uses bypass flags", () => {
-  const args = buildCodebuddyTurnArgs(baseJob, { isWhip: false, permissionMode: "read-only", dataDir: "/tmp/d", boardSessionId: "s1" }, baseOpts);
-  assert.equal(valueAfter(args, "--permission-mode"), "dontAsk");
-  assert.equal(valueAfter(args, "--tools"), "Read,Grep,Glob");
-  for (const bad of ["bypassPermissions", "-y", "--dangerously-skip-permissions", "--strict-mcp-config"]) {
-    assert.equal(args.includes(bad), false, `forbidden flag ${bad}`);
+function allowedTokens(args) {
+  const i = args.indexOf("--allowedTools");
+  assert.ok(i >= 0, "missing --allowedTools");
+  const end = args.indexOf("--append-system-prompt");
+  assert.ok(end > i, "--append-system-prompt must follow --allowedTools");
+  return args.slice(i + 1, end);
+}
+
+test("read-only maps to dontAsk + strict-mcp-config with board-aware --tools and standalone --allowedTools tokens", () => {
+  const noBoard = buildCodebuddyTurnArgs(baseJob, { isWhip: false, enableBoard: false, permissionMode: "read-only", dataDir: "/tmp/d", boardSessionId: "s1" }, baseOpts);
+  assert.equal(valueAfter(noBoard, "--permission-mode"), "dontAsk");
+  assert.equal(valueAfter(noBoard, "--tools"), "Read,Grep,Glob");
+  assert.ok(noBoard.includes("--strict-mcp-config"));
+  assert.equal(noBoard.includes("--allowedTools"), false);
+  for (const bad of ["bypassPermissions", "-y", "--dangerously-skip-permissions"]) {
+    assert.equal(noBoard.includes(bad), false, `forbidden flag ${bad}`);
   }
+
+  const withBoard = buildCodebuddyTurnArgs(baseJob, { isWhip: false, enableBoard: true, permissionMode: "read-only", dataDir: "/tmp/d", boardSessionId: "s1" }, baseOpts);
+  assert.equal(valueAfter(withBoard, "--permission-mode"), "dontAsk");
+  assert.equal(valueAfter(withBoard, "--tools"), "Read,Grep,Glob,ToolSearch,DeferExecuteTool");
+  assert.ok(withBoard.includes("--strict-mcp-config"));
+  assert.deepEqual(allowedTokens(withBoard), [
+    "Read", "Grep", "Glob", "ToolSearch", "DeferExecuteTool", ...BOARD_TOOL_NAMES,
+  ]);
+  assert.ok(valueAfter(withBoard, "--append-system-prompt").includes("ToolSearch"));
 });
 
-test("auto and acceptEdits permission modes pass through directly", () => {
-  for (const mode of ["auto", "acceptEdits"]) {
-    const args = buildCodebuddyTurnArgs(baseJob, { isWhip: false, permissionMode: mode, dataDir: "/tmp/d", boardSessionId: "s1" }, baseOpts);
+test("acceptEdits, auto and bypassPermissions pass through without --tools or --strict-mcp-config", () => {
+  for (const mode of ["acceptEdits", "auto", "bypassPermissions"]) {
+    const args = buildCodebuddyTurnArgs(baseJob, { isWhip: false, enableBoard: true, permissionMode: mode, dataDir: "/tmp/d", boardSessionId: "s1" }, baseOpts);
     assert.equal(valueAfter(args, "--permission-mode"), mode);
     assert.equal(args.includes("--tools"), false);
+    assert.equal(args.includes("--strict-mcp-config"), false);
+    assert.deepEqual(allowedTokens(args), ["ToolSearch", "DeferExecuteTool", ...BOARD_TOOL_NAMES]);
   }
 });
 
@@ -59,10 +80,12 @@ test("first turn uses --session-id, whip uses --resume on same cbSessionId", () 
   assert.equal(whip.includes("--session-id"), false);
 });
 
-test("model and effort are omitted when empty and forwarded when set (per-turn beats job default)", () => {
-  const empty = buildCodebuddyTurnArgs(baseJob, { isWhip: false, permissionMode: "auto", dataDir: "/tmp/d", boardSessionId: "s1" }, baseOpts);
+test("model, effort, maxTurns and autocompact are omitted when empty/invalid and forwarded when set", () => {
+  const empty = buildCodebuddyTurnArgs(baseJob, { isWhip: false, permissionMode: "auto", maxTurns: 0, autocompact: "auto", dataDir: "/tmp/d", boardSessionId: "s1" }, baseOpts);
   assert.equal(empty.includes("--model"), false);
   assert.equal(empty.includes("--effort"), false);
+  assert.equal(empty.includes("--max-turns"), false);
+  assert.equal(empty.includes("--autocompact"), false);
 
   const withJobDefault = buildCodebuddyTurnArgs({ ...baseJob, model: "glm-5.3", reasoningEffort: "medium" }, { isWhip: false, dataDir: "/tmp/d", boardSessionId: "s1" }, baseOpts);
   assert.equal(valueAfter(withJobDefault, "--model"), "glm-5.3");
@@ -70,14 +93,16 @@ test("model and effort are omitted when empty and forwarded when set (per-turn b
 
   const withOverride = buildCodebuddyTurnArgs(
     { ...baseJob, model: "glm-5.3", reasoningEffort: "medium" },
-    { isWhip: false, model: "deepseek-v4.1-flash", reasoningEffort: "high", dataDir: "/tmp/d", boardSessionId: "s1" },
+    { isWhip: false, model: "deepseek-v4.1-flash", reasoningEffort: "high", maxTurns: 12, autocompact: "50000", dataDir: "/tmp/d", boardSessionId: "s1" },
     baseOpts,
   );
   assert.equal(valueAfter(withOverride, "--model"), "deepseek-v4.1-flash");
   assert.equal(valueAfter(withOverride, "--effort"), "high");
+  assert.equal(valueAfter(withOverride, "--max-turns"), "12");
+  assert.equal(valueAfter(withOverride, "--autocompact"), "50000");
 });
 
-test("board MCP config is inline JSON with paired flags and allowedTools string followed by append-system-prompt", () => {
+test("board MCP config is inline JSON and append-system-prompt terminates variadic --allowedTools", () => {
   const cfg = JSON.parse(buildBoardMcpConfig({
     dataDir: "/tmp/data dir",
     sessionId: "antigravity-conv-1",
@@ -89,7 +114,6 @@ test("board MCP config is inline JSON with paired flags and allowedTools string 
   const srv = cfg.mcpServers.codebuddy_board;
   assert.equal(srv.command, process.execPath);
   assert.equal(srv.args[0], baseOpts.boardScriptPath);
-  assert.equal(srv.args.length % 2, 1); // script + 3 pairs + --job-id pair = 9
   assert.equal(srv.args.length, 9);
   assert.deepEqual(srv.args.slice(1), [
     "--data-dir", "/tmp/data dir",
@@ -99,17 +123,16 @@ test("board MCP config is inline JSON with paired flags and allowedTools string 
   ]);
 
   const args = buildCodebuddyTurnArgs(baseJob, { isWhip: false, enableBoard: true, dataDir: "/tmp/d", boardSessionId: "antigravity-conv-1" }, baseOpts);
-  const allowedStr = valueAfter(args, "--allowedTools");
-  for (const t of BOARD_TOOL_NAMES) assert.ok(allowedStr.includes(t), `missing ${t}`);
-  assert.equal(args[args.indexOf("--allowedTools") + 2], "--append-system-prompt");
+  for (const t of BOARD_TOOL_NAMES) assert.ok(allowedTokens(args).includes(t), `missing ${t}`);
+  assert.equal(args.indexOf(BOARD_TOOL_NAMES[BOARD_TOOL_NAMES.length - 1]) + 1, args.indexOf("--append-system-prompt"));
   const sysPrompt = valueAfter(args, "--append-system-prompt");
   assert.ok(sysPrompt.includes('"backend"'));
   assert.ok(sysPrompt.toLowerCase().includes("never enter plan mode"));
+  assert.ok(sysPrompt.includes("If board tools are deferred, call ToolSearch first to load them and invoke them via DeferExecuteTool."));
 
   const noBoard = buildCodebuddyTurnArgs(baseJob, { isWhip: false, enableBoard: false, dataDir: "/tmp/d" }, baseOpts);
   assert.equal(noBoard.includes("--mcp-config"), false);
   assert.equal(noBoard.includes("--allowedTools"), false);
-  // even without board, append-system-prompt tells worker to reply directly and never enter plan mode
   assert.ok(valueAfter(noBoard, "--append-system-prompt").toLowerCase().includes("never enter plan mode"));
 });
 

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { runCodebuddyTurn } from "../src/codebuddy-runtime.mjs";
 import { prepareWorktree, killProcessTree, killProcessTreeSync } from "../src/git-workspace.mjs";
-import { addJobEvent, createJobStore, finishJobRecord, loadJson, withFileLock } from "../src/job-store.mjs";
+import { addJobEvent, createJobStore, findDirectWriteConflict, finishJobRecord, loadJson, withFileLock } from "../src/job-store.mjs";
 
 const RUNNER_INSTANCE_ID = `inst_${process.pid}_${crypto.randomBytes(3).toString("hex")}`;
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -284,7 +284,9 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
     addJobEvent(liveJob, "abort", reason);
     dirty = true;
     escalationTimer = setTimeout(() => {
-      if (!finalized) stopAborted(reason, false);
+      if (!finalized && (!currentChild || (currentChild.exitCode == null && currentChild.signalCode == null))) {
+        stopAborted(reason, false);
+      }
     }, 12_000);
     saveProgress();
     abortHandle?.abort(reason);
@@ -339,6 +341,22 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
       await finalize(liveJob, "aborted", reason, "abort", reason);
       return;
     }
+
+    if (!liveJob.worktreePath && liveJob.permissionMode !== "read-only" && !liveJob.cancelRequested && !shutdown) {
+      let conflict;
+      store.updateJobs((jobs) => {
+        conflict = findDirectWriteConflict(jobs, {
+          cwd: liveJob.cwd, permissionMode: liveJob.permissionMode, worktree: false, excludeJobId: liveJob.jobId,
+        });
+        return;
+      });
+      if (conflict) {
+        const msg = `Worktree 已跳过且同一工作目录已有施工任务正在运行: ${conflict.jobId}，已中止本次写入以防并发覆盖`;
+        await finalize(liveJob, "failed", msg, "error", msg);
+        return;
+      }
+    }
+
     await runCodebuddyTurn(liveJob, input, {
       dataDir: store.DATA_DIR,
       pluginRoot: PLUGIN_ROOT,

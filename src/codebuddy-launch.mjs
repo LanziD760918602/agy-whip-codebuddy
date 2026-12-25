@@ -6,7 +6,7 @@ export const BOARD_SERVER_NAME = "codebuddy_board";
 export const BOARD_TOOL_NAMES = ["board_read", "board_post", "board_pin"]
   .map((name) => `mcp__${BOARD_SERVER_NAME}__${name}`);
 
-export const PERMISSION_MODES = ["read-only", "auto", "acceptEdits"];
+export const PERMISSION_MODES = ["read-only", "acceptEdits", "auto", "bypassPermissions"];
 
 export function isRegularFile(filePath) {
   try {
@@ -68,7 +68,11 @@ export function buildCodebuddyTurnArgs(job, turn, { boardScriptPath, nodePath = 
   const args = ["-p", "--output-format", "stream-json", "--input-format", "stream-json"];
 
   if (permissionMode === "read-only") {
-    args.push("--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob");
+    args.push(
+      "--permission-mode", "dontAsk",
+      "--tools", turn.enableBoard ? "Read,Grep,Glob,ToolSearch,DeferExecuteTool" : "Read,Grep,Glob",
+      "--strict-mcp-config",
+    );
   } else {
     args.push("--permission-mode", permissionMode);
   }
@@ -81,8 +85,17 @@ export function buildCodebuddyTurnArgs(job, turn, { boardScriptPath, nodePath = 
   if (model) args.push("--model", model);
   if (effort) args.push("--effort", effort);
 
+  const maxTurns = Number(turn.maxTurns ?? turn.max_turns);
+  if (Number.isInteger(maxTurns) && maxTurns > 0) args.push("--max-turns", String(maxTurns));
+  if (typeof turn.autocompact === "string" && turn.autocompact.trim() && turn.autocompact.trim() !== "auto") {
+    args.push("--autocompact", turn.autocompact.trim());
+  }
+
   const role = turn.agentName || job.agentName || "worker";
   if (turn.enableBoard) {
+    const allowed = permissionMode === "read-only"
+      ? ["Read", "Grep", "Glob", "ToolSearch", "DeferExecuteTool", ...BOARD_TOOL_NAMES]
+      : ["ToolSearch", "DeferExecuteTool", ...BOARD_TOOL_NAMES];
     args.push(
       "--mcp-config",
       buildBoardMcpConfig({
@@ -93,16 +106,17 @@ export function buildCodebuddyTurnArgs(job, turn, { boardScriptPath, nodePath = 
         nodePath,
         boardScriptPath,
       }),
-      "--allowedTools", BOARD_TOOL_NAMES.join(" "),
+      "--allowedTools",
+      ...allowed,
     );
   }
 
   const instructions = [
-    `You are worker "${role}" executing one delegated task headlessly for Antigravity.`,
+    `You are worker "${role}" executing a delegated task or collaborating as a peer with Antigravity headlessly.`,
     "Never enter plan mode, never write plan files, and never call ExitPlanMode.",
     "Do not ask the human user interactive questions. When done or blocked, reply directly in concise engineering Chinese (or the language of the task prompt) with results, changed files, verification evidence, and remaining blockers.",
     turn.enableBoard
-      ? `Your board role name is ${JSON.stringify(role)}. Use ${BOARD_SERVER_NAME} MCP tools (${BOARD_TOOL_NAMES.join(", ")}) to read pinned contracts and post notes/handoffs/questions/blockers; address urgent messages or questions to role "overseer". Read the board first if the task mentions pinned contracts or teammates.`
+      ? `Your board role name is ${JSON.stringify(role)}. If board tools are deferred, call ToolSearch first to load them and invoke them via DeferExecuteTool. Use ${BOARD_SERVER_NAME} MCP tools (${BOARD_TOOL_NAMES.join(", ")}) to read pinned contracts and post notes/handoffs/questions/blockers; address urgent messages or questions to role "overseer". Read the board first if the task mentions pinned contracts or teammates.`
       : "",
   ].filter(Boolean).join(" ");
   args.push("--append-system-prompt", instructions);

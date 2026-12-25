@@ -143,6 +143,20 @@ try {
   } else {
     const jobs = options.specs.map(({ jobId, whipCount }) => `${jobId} (whip ${whipCount})`).join(", ");
     console.error(`Timed out waiting for ${jobs} after ${options.timeoutMs / 1000}s.`);
+    try {
+      const all = JSON.parse(fs.readFileSync(path.join(options.dataDir, "jobs.json"), "utf8"));
+      for (const spec of options.specs) {
+        const job = Array.isArray(all) && all.find((j) => j?.jobId === spec.jobId && j.whipCount === spec.whipCount && j.status === "running");
+        if (!job) continue;
+        const startedMs = Date.parse(job.startedAt);
+        const elapsedSec = Number.isFinite(startedMs) ? Math.max(0, Math.round((Date.now() - startedMs) / 1000)) : "?";
+        const lastEv = Array.isArray(job.events) && job.events.length ? job.events[job.events.length - 1] : null;
+        const lastText = lastEv ? `[${lastEv.type}] ${String(lastEv.text || "").slice(0, 120)}` : "(无事件)";
+        console.error(`Running summary: ${job.jobId} elapsed=${elapsedSec}s heartbeatAt=${job.heartbeatAt || "(无心跳)"} lastEvent=${lastText}`);
+      }
+    } catch {
+      // Best-effort summary only; jobs.json may be mid-write.
+    }
     process.exitCode = 2;
   }
 } catch (error) {

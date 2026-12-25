@@ -1,0 +1,13 @@
+{
+  "name": "codebuddy-overseer",
+  "displayName": "CodeBuddy 监工",
+  "version": "0.1.0",
+  "description": "Run parallel CodeBuddy CLI jobs with optional Git worktrees, event-driven waits, and a conversation-scoped blackboard in the sidebar.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 CodeBuddy 监工侧边栏查看任务状态和协作黑板",
+    "让 CodeBuddy 实现这个需求，完成后由你审查 git diff 并跑测试验收",
+    "派只读模式的 CodeBuddy 对当前改动做一次深度 Code Review"
+  ],
+  "author": "LanziD"
+}

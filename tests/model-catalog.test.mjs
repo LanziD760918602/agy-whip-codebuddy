@@ -120,11 +120,11 @@ test("loadCodebuddyModelCatalog caches, dedupes inflight calls, force-refreshes 
   assert.ok(unavailable.error.length > 0);
   assert.ok(typeof unavailable.fetchedAt === "string");
 
-  // Cached failure also respects TTL unless forced; restoring binary then forcing recovers.
+  // Cached failure uses short error TTL (15s), recovers automatically once expired or when forced.
   process.env.CODEBUDDY_BINARY_PATH = helpScript;
   const stillCached = await loadCodebuddyModelCatalog();
   assert.equal(stillCached.source, "unavailable");
-  const recovered = await loadCodebuddyModelCatalog({ force: true });
-  assert.equal(recovered.source, "codebuddy --help");
+  const autoRecovered = await loadCodebuddyModelCatalog({ now: Date.now() + 20_000 });
+  assert.equal(autoRecovered.source, "codebuddy --help");
   assert.deepEqual(getCachedModelCatalog().models.map((m) => m.id), ["official-b"]);
 });

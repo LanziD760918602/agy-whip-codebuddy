@@ -428,7 +428,7 @@ server.registerTool(
   {
     title: "CodeBuddy 监工",
     description:
-      "Open or refresh the CodeBuddy Overseer monitor panel in the Antigravity side pane or sidebar, scoped to the current Antigravity conversation when session_id is provided.",
+      "Use ONLY when the user explicitly asks to open or use CodeBuddy / WorkBuddy Code CLI. Open or refresh the CodeBuddy Overseer monitor panel in the Antigravity side pane or sidebar, scoped to the current Antigravity conversation when session_id is provided.",
     inputSchema: {
       session_id: SESSION_ID_SCHEMA
         .describe("Current Antigravity Conversation ID so the side pane displays only this session's jobs by default."),
@@ -462,7 +462,7 @@ server.registerTool(
   {
     title: "派活给 CodeBuddy",
     description:
-      "Dispatch a new task to headless CodeBuddy Code CLI (`codebuddy -p`). Pass session_id (the current Antigravity Conversation ID) so the task stays scoped to this session in the sidebar monitor and blackboard.",
+      "Use ONLY when the user explicitly asks to send a task to or collaborate with CodeBuddy / WorkBuddy Code CLI (`codebuddy` / `cbc`). Dispatch a new task to headless CodeBuddy Code CLI (`codebuddy -p`). Pass session_id (the current Antigravity Conversation ID) so the task stays scoped to this session in the sidebar monitor and blackboard.",
     inputSchema: {
       prompt: z.string().min(1).describe("Detailed, structured task specification for CodeBuddy."),
       session_id: REQUIRED_SESSION_ID

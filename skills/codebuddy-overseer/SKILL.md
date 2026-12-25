@@ -3,18 +3,23 @@ name: codebuddy-overseer
 description: >-
   On-demand overseer workflow for delegating coding, refactoring, debugging,
   testing, read-only code review, or peer discussion tasks to the local CodeBuddy
-  Code CLI (WorkBuddy Code CLI, command `codebuddy` / `cbc`) via this plugin's MCP
-  tools and sidebar monitor. Trigger ONLY when the user explicitly asks to use
-  CodeBuddy / WorkBuddy Code CLI / cbc for a task, follow up (返工/抽鞭子) on an
-  existing CodeBuddy job, hold a multi-turn peer discussion with CodeBuddy, or open
-  the CodeBuddy 监工 monitor panel. Refers ONLY to the CodeBuddy CLI, NOT the
-  WorkBuddy desktop application. Stay completely inactive when the user does not
-  mention CodeBuddy / WorkBuddy Code CLI.
+  Code CLI (WorkBuddy Code CLI, command `codebuddy` / `cbc`) via this plugin's
+  MCP tools and sidebar monitor. Trigger ONLY when the user explicitly asks to
+  send a task to or use CodeBuddy / WorkBuddy Code CLI / cbc, follow up
+  (返工/抽鞭子) on an existing CodeBuddy job, hold a peer discussion with
+  CodeBuddy, or open the CodeBuddy 监工 monitor panel. Never trigger proactively
+  on ordinary tasks when the user does not mention CodeBuddy or WorkBuddy Code
+  CLI. Refers ONLY to the CodeBuddy CLI, NOT the WorkBuddy desktop application.
 ---
 
 # CodeBuddy Overseer Workflow
 
-仅在用户明确要求使用 **CodeBuddy**、**WorkBuddy Code**（指 CLI `codebuddy`/`cbc`，**不是 WorkBuddy 桌面版应用**）、**cbc** 派活、返工/抽鞭子、审查、平级讨论，或要求打开 CodeBuddy 监工面板时使用本技能。用户没点名 CodeBuddy 时不要主动调用本插件工具。
+Use this skill ONLY when the user explicitly asks to send a task to or use
+**CodeBuddy** / **WorkBuddy Code** (CLI `codebuddy`/`cbc`, **NOT the WorkBuddy
+desktop application**), follow up (返工/抽鞭子) on an existing CodeBuddy job,
+hold a peer discussion with CodeBuddy, or open the CodeBuddy 监工 monitor panel.
+Do NOT proactively use this plugin on ordinary tasks when the user has not
+explicitly requested CodeBuddy / WorkBuddy Code CLI.
 
 使用本插件挂载的 MCP 工具。Antigravity 会按插件安装目录名给工具加命名空间（如 `agy-whip-codebuddy`），在当前工具列表中按下方工具短名查找即可。插件为每次任务独立拉起无头进程 `codebuddy -p --input-format stream-json --output-format stream-json`，返工用 `--resume` 续接同一 CLI 会话，每次任务强制应用侧边栏权限上限，并通过文件信号实时汇报进度。
 

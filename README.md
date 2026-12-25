@@ -19,16 +19,18 @@
    - 其他位置可用环境变量 `CODEBUDDY_BINARY_PATH` 指定，支持 `.js`/`.mjs`/`.cjs` 入口、`.exe` 或 `.cmd` 包装路径。
 3. 确保运行 `codebuddy` 时用户登录态与 `.codebuddy` 日志目录可读（若系统/沙箱拦截了凭证文件读取导致报 `Authentication required`，请放行该 CLI 运行）。
 
-## 权限档位
+## 权限档位与模型选择
 
 | 界面参数 | CLI 实际参数 | 适用场景 |
 | --- | --- | --- |
-| `read-only`（只读） | `--permission-mode dontAsk --tools Read,Grep,Glob` | 并行 Code Review、只读排查；不改文件、不写计划文件、不进 plan 模式 |
-| `auto`（自动施工，默认） | `--permission-mode auto` | 写代码/跑命令；由 CodeBuddy 内置 AI reviewer 自动审批需确认的操作 |
+| `read-only`（只读） | `--permission-mode dontAsk --tools Read,Grep,Glob[,ToolSearch,DeferExecuteTool] --strict-mcp-config` | 并行 Code Review、只读排查与平级讨论；开启黑板时可正常读写黑板双向沟通，同时隔绝本机其他外部 MCP |
 | `acceptEdits`（编辑放行） | `--permission-mode acceptEdits` | 仅自动放行文件编辑；无头 Bash 仍需审批，非必要不选 |
+| `auto`（自动施工，默认） | `--permission-mode auto` | 写代码/跑命令；由 CodeBuddy 内置 AI reviewer 自动审批常规操作，保留本机原有 MCP |
+| `bypassPermissions`（完全权限） | `--permission-mode bypassPermissions` | 跳过所有常规工具/命令审批弹窗（保留 CLI 内置 HIGH/CRITICAL 极高危拦截）；需侧边栏权限上限解锁 |
 
-- 侧边栏「最高权限上限」（`permissionCeiling`）会强制压低超出的派单权限。
-- **同目录写互斥**：同一 `cwd` 下若有非 worktree 的施工任务正在运行，再派写任务会直接拒绝（提示改用 `read-only` 或 `worktree: true`）。只读任务之间不互斥。
+- **官方模型下拉菜单**：侧边栏自动解析 `codebuddy --help` 官方与本地自定义模型，并白名单读取 `~/.codebuddy/models.json` 补全上下文窗口与默认思考强度（绝不读取 API Key/Token），支持搜索过滤、一键刷新和自定义模型 ID 兜底。
+- 侧边栏「最高权限上限」（`permissionCeiling`）会强制压低超出的派单权限；调低上限低于默认权限时前端自动钳位。
+- **同目录写互斥**：同一 `cwd` 下若有非 worktree 的施工任务正在运行，再派写任务会直接拒绝（提示改用 `read-only` 或 `worktree: true`）；非 Git 目录 `worktree: true` 回退直写前也会二次检查写互斥。只读任务之间不互斥。
 - 每个任务强制附带系统提示：禁止进入 plan mode、禁止写计划文件、禁止调用 `ExitPlanMode`。
 
 ## 本地构建、测试与部署

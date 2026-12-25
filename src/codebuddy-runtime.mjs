@@ -226,6 +226,7 @@ export async function runCodebuddyTurn(job, input, {
               emitEvent("think", shorten(thinkText, 160));
             }
           } else if (block.type === "tool_use") {
+            thinkStarted = false;
             const desc = describeToolUse(block.name, block.input);
             const isBoardPost = block.name === "DeferExecuteTool"
               ? block.input?.toolName === "mcp__codebuddy_board__board_post"

@@ -7,6 +7,7 @@ import { resolveCodebuddyLaunchSpec } from "./codebuddy-launch.mjs";
 
 const execFileAsync = promisify(execFile);
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const ERROR_CACHE_TTL_MS = 15 * 1000;
 
 let cachedCatalog = null;
 let cachedAt = 0;
@@ -77,8 +78,11 @@ async function fetchCatalog() {
   }
 }
 
-export async function loadCodebuddyModelCatalog({ force = false } = {}) {
-  if (!force && cachedCatalog && Date.now() - cachedAt < CACHE_TTL_MS) return cachedCatalog;
+export async function loadCodebuddyModelCatalog({ force = false, now = Date.now() } = {}) {
+  if (!force && cachedCatalog) {
+    const ttl = cachedCatalog.source === "unavailable" ? ERROR_CACHE_TTL_MS : CACHE_TTL_MS;
+    if (now - cachedAt < ttl) return cachedCatalog;
+  }
   if (inflight) return inflight;
   inflight = fetchCatalog()
     .then((result) => {

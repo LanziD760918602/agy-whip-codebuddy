@@ -4,6 +4,14 @@
   "description": "Antigravity native overseer plugin for local CodeBuddy Code CLI (codebuddy -p) with sidebar monitor and blackboard.",
   "author": "LanziD",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LanziD760918602/agy-whip-codebuddy.git"
+  },
+  "homepage": "https://github.com/LanziD760918602/agy-whip-codebuddy#readme",
+  "bugs": {
+    "url": "https://github.com/LanziD760918602/agy-whip-codebuddy/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=20"

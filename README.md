@@ -1,63 +1,168 @@
-# CodeBuddy 监工（codebuddy-overseer）
+<p align="center">
+  <img src="./assets/logo.svg" width="76" height="76" alt="CodeBuddy 监工 Logo" />
+</p>
 
-一个轻量、稳定优先的 **Antigravity 原生插件**：把本机已登录的 **CodeBuddy Code CLI**（WorkBuddy Code CLI，命令 `codebuddy` / `cbc`，不是 WorkBuddy 桌面应用）作为无头子代理（`codebuddy -p`）来派活、并行审查、Git worktree 并行施工和抽鞭子返工，并提供右侧栏「任务监控 + 协作黑板」面板。
+<h1 align="center">CodeBuddy 监工（agy-whip-codebuddy）</h1>
 
-> 本项目是 [kingrichsound/agy-whip-codex](https://github.com/kingrichsound/agy-whip-codex)（MIT License）的派生改造版本，保留了其任务面板、协作黑板、双 fork 后台 Runner、文件锁/心跳/僵尸回收、`wait-job` 文件信号唤醒和 Worktree 设计，将底层执行引擎替换为 CodeBuddy CLI 的 `stream-json` 无头协议，并移除了 Codex 专属能力（额度条、速度档、GitHub 更新检查、龙语、缓存保活）。
+<p align="center">
+  让 <strong>Antigravity</strong> 原生调度本地 <strong>CodeBuddy Code CLI / WorkBuddy Code CLI</strong>（<code>codebuddy</code> / <code>cbc</code>）的轻量监工插件：<br/>
+  支持<strong>子代理派活施工</strong>、<strong>平级双向讨论</strong>、<strong>Git Worktree 并行隔离</strong>、<strong>官方模型下拉菜单</strong>与<strong>右侧栏协作黑板</strong>。
+</p>
 
-## 设计特点（少维护、不脆弱）
+> 本项目基于 **kingrichsound** 开发的开源项目 [kingrichsound/agy-whip-codex](https://github.com/kingrichsound/agy-whip-codex)（MIT License）进行二次开发与适配。保留其高稳定工程骨架（文件锁、双 fork 后台 Runner、心跳回收、事件驱动等待、协作黑板与 Git Worktree 隔离），将底层执行引擎替换为 CodeBuddy Code CLI 的无头 `stream-json` 协议，并精简移除了 Codex 专属能力。
 
-- **不改 `app.asar`、不改宿主配置**：只用 Antigravity 标准插件结构（`plugin.json`、`mcp_config.json`、`skills/`）与开放 MCP Apps 标准（`_meta.ui.resourceUri`、`text/html;profile=mcp-app`）。
-- **无长驻引擎连接**：每次派单/返工独立拉起一个 `codebuddy -p` 子进程，跑完即退；双 fork 脱离 MCP 宿主进程树，重开侧边栏不会杀掉施工中的任务。返工通过 `--resume <sessionId>` 续接原会话上下文。
-- **事件驱动等待**：主代理用 `wait-job.mjs`（`fs.watch` + 慢速兜底）等待完成信号文件，不空轮询、不做 4 分钟缓存保活烧 token。
-- **按需隐藏**：只有用户在对话里明确点名 CodeBuddy / WorkBuddy Code CLI / cbc 派活或打开面板时，`codebuddy-overseer` skill 才触发；平时不占用上下文。
+---
+
+## 界面预览
+
+> 以下为脱敏演示数据在真实侧边栏界面中的渲染效果，自动跟随 Antigravity 浅色 / 深色主题。
+
+<table>
+  <tr>
+    <td align="center" width="34%">
+      <img src="./assets/preview-models.png" alt="模型下拉选择与权限配置" /><br/>
+      <sub><b>模型下拉菜单</b>（动态解析 CLI 模型 + 搜索 + 刷新）</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="./assets/preview-monitor.png" alt="任务监控与实时事件流" /><br/>
+      <sub><b>任务监控</b>（Worktree 并行、实时事件、抽鞭子返工）</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="./assets/preview-board.png" alt="协作黑板深色主题" /><br/>
+      <sub><b>协作黑板</b>（置顶契约、双向留言流、深色自适应）</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 核心特性
+
+- **原生零侵入集成**：严格遵循 Antigravity 标准插件清单（`plugin.json`、`mcp_config.json`、`skills/`）与开放 MCP Apps 标准（`text/html;profile=mcp-app`），**不改 `app.asar`、不改宿主配置**。
+- **子代理施工 + 平级双向沟通**：既能让 Antigravity 派活写代码、审 `git diff` 并抽鞭子返工（`--resume` 续接会话记忆），也支持只读模式下通过协作黑板进行多轮平级方案评审与交叉审查。
+- **官方模型下拉菜单**：自动解析本机 `codebuddy --help` 的实时模型列表，并白名单读取 `~/.codebuddy/models.json` 补全上下文窗口与默认思考强度（绝不读取任何 API Key / Token），支持搜索过滤、一键刷新与自定义模型 ID 兜底。
+- **4 档权限 + 权限上限锁**：侧边栏提供默认权限与最高权限上限两级控制，同时内置同目录写互斥与非 Git 回退写冲突拦截。
+- **长流程稳健运行**：双 fork 脱离宿主进程树（重开侧边栏不中断施工）、事件驱动唤醒（`wait-job.mjs` 监听信号文件，无空轮询）、多轮思考事件与实时用量可观测。
+- **严格按需触发**：仅在你明确提到使用 **CodeBuddy / WorkBuddy Code CLI / `cbc`** 时才激活，日常对话完全隐身不污染上下文。
+
+---
 
 ## 前置要求
 
-1. Node.js `>= 20`（与本机 `codebuddy` 兼容的 Node 版本即可）。
-2. 已全局安装并登录 CodeBuddy Code CLI（`@tencent-ai/codebuddy-code`）。
-   - 默认在 Windows 下自动查找 `%APPDATA%\npm\node_modules\@tencent-ai\codebuddy-code\dist\codebuddy.js` 并用当前 Node 拉起（绕过 `reg.exe` 等包装开销）。
-   - 其他位置可用环境变量 `CODEBUDDY_BINARY_PATH` 指定，支持 `.js`/`.mjs`/`.cjs` 入口、`.exe` 或 `.cmd` 包装路径。
-3. 确保运行 `codebuddy` 时用户登录态与 `.codebuddy` 日志目录可读（若系统/沙箱拦截了凭证文件读取导致报 `Authentication required`，请放行该 CLI 运行）。
+1. **Node.js `>= 20`**（与本机 `codebuddy` 兼容即可）。
+2. 已全局安装并完成登录的 **CodeBuddy Code CLI（WorkBuddy Code CLI）**（包名 `@tencent-ai/codebuddy-code`，命令 `codebuddy` / `cbc`，**非 WorkBuddy 桌面版应用**）：
+   ```bash
+   npm install -g @tencent-ai/codebuddy-code
+   codebuddy --version
+   ```
+   - 请先在终端正常运行一次 `codebuddy` 完成登录验证，确保本机登录态可用。
+   - Windows 下插件默认自动查找 `%APPDATA%\npm\node_modules\@tencent-ai\codebuddy-code\dist\codebuddy.js` 并直接以 Node 拉起；macOS / Linux 默认调用 `PATH` 中的 `codebuddy`。如安装路径特殊，可通过环境变量 `CODEBUDDY_BINARY_PATH` 指定（支持 `.js` / `.mjs` / `.cjs` / `.exe` / `.cmd`）。
+3. **Antigravity** 桌面端（已支持自定义插件与侧边栏 MCP Apps 面板）。
 
-## 权限档位与模型选择
+---
 
-| 界面参数 | CLI 实际参数 | 适用场景 |
-| --- | --- | --- |
-| `read-only`（只读） | `--permission-mode dontAsk --tools Read,Grep,Glob[,ToolSearch,DeferExecuteTool] --strict-mcp-config` | 并行 Code Review、只读排查与平级讨论；开启黑板时可正常读写黑板双向沟通，同时隔绝本机其他外部 MCP |
-| `acceptEdits`（编辑放行） | `--permission-mode acceptEdits` | 仅自动放行文件编辑；无头 Bash 仍需审批，非必要不选 |
-| `auto`（自动施工，默认） | `--permission-mode auto` | 写代码/跑命令；由 CodeBuddy 内置 AI reviewer 自动审批常规操作，保留本机原有 MCP |
-| `bypassPermissions`（完全权限） | `--permission-mode bypassPermissions` | 跳过所有常规工具/命令审批弹窗（保留 CLI 内置 HIGH/CRITICAL 极高危拦截）；需侧边栏权限上限解锁 |
+## 安装指南
 
-- **官方模型下拉菜单**：侧边栏自动解析 `codebuddy --help` 官方与本地自定义模型，并白名单读取 `~/.codebuddy/models.json` 补全上下文窗口与默认思考强度（绝不读取 API Key/Token），支持搜索过滤、一键刷新和自定义模型 ID 兜底。
-- 侧边栏「最高权限上限」（`permissionCeiling`）会强制压低超出的派单权限；调低上限低于默认权限时前端自动钳位。
-- **同目录写互斥**：同一 `cwd` 下若有非 worktree 的施工任务正在运行，再派写任务会直接拒绝（提示改用 `read-only` 或 `worktree: true`）；非 Git 目录 `worktree: true` 回退直写前也会二次检查写互斥。只读任务之间不互斥。
-- 每个任务强制附带系统提示：禁止进入 plan mode、禁止写计划文件、禁止调用 `ExitPlanMode`。
+### 方式一：Git 克隆一键部署（推荐）
 
-## 本地构建、测试与部署
-
-```powershell
+```bash
+git clone https://github.com/LanziD760918602/agy-whip-codebuddy.git
+cd agy-whip-codebuddy
 npm install
-npm test
 npm run deploy
 ```
 
-`npm run deploy` 会先执行 `scripts/build-ui.mjs` 生成单文件 `dist/monitor.html`，然后安全同步到 `~/.gemini/config/plugins/agy-whip-codebuddy`（只清理该目录下的 `src/scripts/skills/dist` 子目录并复制清单文件，绝不触碰其他插件），最后安装生产依赖。
+### 方式二：从 Releases 下载压缩包安装
 
-部署后在 Antigravity 中：
+1. 前往本仓库右侧 **[Releases](https://github.com/LanziD760918602/agy-whip-codebuddy/releases)** 下载最新版源码压缩包并解压。
+2. 在解压目录打开终端执行：
+   ```bash
+   npm install
+   npm run deploy
+   ```
 
-1. 打开 Customizations（自定义/插件）启用 `agy-whip-codebuddy`（若列表未刷新可重载窗口）。
-2. 点击右侧辅助栏 `+` → **CodeBuddy 监工** 打开面板。
-3. 在主对话直接说：
-   - 「让 CodeBuddy 只读审查一下当前目录的改动」（自动走 `read-only`）
-   - 「让 CodeBuddy 修一下 xxx 并跑测试，你负责验收 diff」
-   - 面板底部输入整改意见点「发回对话抽鞭子」，或在对话里直接要求返工（走 `codebuddy --resume`）。
-4. 多个写任务并行时，在对话中明确要求「用 worktree 并行施工」，主代理会传 `worktree: true`、用 `board_pin` 写契约并在合并验证后清理 worktree。
+> **`npm run deploy` 做了什么？**  
+> 1. 构建单文件侧边栏界面 `dist/monitor.html`；  
+> 2. 安全同步插件运行文件至 `~/.gemini/config/plugins/agy-whip-codebuddy`（仅更新该目录，绝不触碰其他插件或全局配置）；  
+> 3. 在部署目录安装 3 个精简生产依赖（`@modelcontextprotocol/sdk`、`@modelcontextprotocol/ext-apps`、`zod`）。
 
-## 卸载
+---
 
-1. 在 Antigravity Customizations 中关闭/移除该插件。
-2. 删除目录 `%USERPROFILE%\.gemini\config\plugins\agy-whip-codebuddy`。
-3. 若使用了 Antigravity 管理的 `${PLUGIN_DATA}` 数据目录，可一并删除对应插件数据目录（不影响 `%USERPROFILE%\.codebuddy` 配置和 Codex 监工）。
+## 在 Antigravity 中启用与使用
+
+1. 打开 Antigravity 的 **Customizations（自定义 / 插件管理）**，启用 **`agy-whip-codebuddy`**（如果刚装完未显示，重载一次 Antigravity 窗口即可）。
+2. 点击右侧辅助栏 **`+` → `CodeBuddy 监工`** 打开监控与配置面板。
+3. 首次打开建议点一下设置区右上角的 **「刷新模型」**，确认模型下拉列表已拉取到你本机 CLI 的最新模型，然后按需选择默认模型、思考强度与权限上限并点击「保存默认设置」。
+
+### 日常对话示例
+
+在 Antigravity 主对话中直接点名 CodeBuddy / WorkBuddy Code 即可触发：
+
+- **只读审查（不改文件、可写黑板）**  
+  > 「让 CodeBuddy 只读审查一下当前目录的改动，重点检查并发和边界条件。」
+- **派活施工 + 主代理验收**  
+  > 「让 CodeBuddy 实现这个需求并补全单元测试，完成后你帮我审查 git diff 并复跑测试验收。」
+- **多任务 Git Worktree 并行施工**  
+  > 「把前后端拆分一下，用 worktree 让 CodeBuddy 并行施工，先在协作黑板置顶接口契约。」
+- **平级双向讨论 / 方案会诊**  
+  > 「以只读模式拉 CodeBuddy 一起讨论一下这个架构方案的取舍，把结论同步到协作黑板。」
+- **抽鞭子返工**  
+  > 在对话中说「让 CodeBuddy 按这几点意见返工」，或直接在侧边栏任务卡片底部输入整改要求点 **「发回对话抽鞭子」**。
+
+---
+
+## 权限档位说明
+
+| 界面档位 | 底层 CLI 参数 | 适用场景 |
+| --- | --- | --- |
+| `read-only`（只读） | `--permission-mode dontAsk --tools Read,Grep,Glob[,ToolSearch,DeferExecuteTool] --strict-mcp-config` | 并行 Code Review、只读排查与平级讨论；开启黑板时可正常读写黑板双向沟通，同时隔绝本机其他外部 MCP |
+| `acceptEdits`（编辑放行） | `--permission-mode acceptEdits` | 仅自动放行文件编辑；无头 Shell 命令仍受限 |
+| `auto`（自动施工，默认） | `--permission-mode auto` | 写代码与跑测试；由 CodeBuddy 内置 AI reviewer 自动审批常规操作，保留本机原有 MCP |
+| `bypassPermissions`（完全权限） | `--permission-mode bypassPermissions` | 跳过所有常规工具/命令审批弹窗（保留 CLI 内置 HIGH/CRITICAL 极高危防护）；需在侧边栏将「最高权限上限」调至 `bypassPermissions` 后生效 |
+
+- **权限上限锁（`permissionCeiling`）**：侧边栏设定的上限会在派单与后台 Runner 两端强制生效，超出上限的请求会被自动降级；调低上限时前端自动钳位默认权限。
+- **同目录写互斥**：同一工作目录下最多同时运行一个非 worktree 的写任务；只读任务可任意并行；多写并行请开启 `worktree: true`。
+
+---
+
+## 常见问题（FAQ）
+
+<details>
+<summary><b>1. 提示「未找到 CodeBuddy Code CLI」怎么办？</b></summary>
+
+确认终端能运行 `codebuddy --version`。如果你使用 nvm、fnm、pnpm 或自定义全局路径，可设置系统环境变量 `CODEBUDDY_BINARY_PATH` 指向实际的 `codebuddy.js`、`codebuddy.exe` 或 `codebuddy` 可执行文件路径，然后重启 Antigravity。
+</details>
+
+<details>
+<summary><b>2. 报错 <code>Authentication required</code> 怎么办？</b></summary>
+
+说明本机 CodeBuddy CLI 尚未登录，或运行环境（如安全软件/沙箱）拦截了凭证目录读取。请在普通终端运行 `codebuddy` 确认登录态正常并能正常对话后再通过插件调用。
+</details>
+
+<details>
+<summary><b>3. 升级 CodeBuddy CLI 后新模型没出现怎么办？</b></summary>
+
+点击侧边栏设置区右上角的 **「刷新模型」** 按钮即可立即重新读取新版本 CLI 的模型列表（内存缓存默认 5 分钟，强制刷新立即生效）。
+</details>
+
+<details>
+<summary><b>4. 如何更新或卸载插件？</b></summary>
+
+- **更新**：在本仓库目录运行 `git pull && npm install && npm run deploy`，然后关闭并重开侧边栏面板。
+- **卸载**：在 Antigravity Customizations 中禁用/移除 `agy-whip-codebuddy`，并删除 `~/.gemini/config/plugins/agy-whip-codebuddy`（如需一并清理历史任务与黑板记录，可删除对应 `${PLUGIN_DATA}` 目录；不会影响 `~/.codebuddy` 及其他插件）。
+</details>
+
+---
+
+## 本地开发与测试
+
+```bash
+npm test           # 运行全部自动化单元与集成测试（纯本地 fake CLI，不消耗额度）
+npm run build:ui   # 仅重新打包侧边栏 dist/monitor.html
+npm run deploy     # 构建并同步部署到本地 Antigravity 插件目录
+```
+
+---
 
 ## 许可、致谢与免责声明
 

@@ -31,13 +31,22 @@ for (const rel of [
 }
 
 console.log("3/4 Installing production dependencies...");
-const npmCli = process.env.npm_execpath && process.env.npm_execpath.endsWith(".js") && fs.existsSync(process.env.npm_execpath)
-  ? process.env.npm_execpath
-  : path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-execFileSync(process.execPath, [npmCli, "install", "--omit=dev", "--no-audit", "--no-fund"], {
-  cwd: TARGET,
-  stdio: "inherit",
-});
+const npmCliCandidates = [
+  process.env.npm_execpath && process.env.npm_execpath.endsWith(".js") ? process.env.npm_execpath : "",
+  path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js"),
+  path.join(path.dirname(process.execPath), "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+].filter((p) => p && fs.existsSync(p));
+if (npmCliCandidates.length > 0) {
+  execFileSync(process.execPath, [npmCliCandidates[0], "install", "--omit=dev", "--no-audit", "--no-fund"], {
+    cwd: TARGET,
+    stdio: "inherit",
+  });
+} else {
+  execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], {
+    cwd: TARGET,
+    stdio: "inherit",
+  });
+}
 
 const sdkPkg = path.join(TARGET, "node_modules", "@modelcontextprotocol", "sdk", "package.json");
 if (!fs.existsSync(sdkPkg)) {

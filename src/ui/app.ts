@@ -1,0 +1,1443 @@
+import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
+import { z } from "zod";
+import { DIFF_TRUNCATION_PREFIX, fileStatusClass, LIVE_DIFF_HEADER, renderDiff } from "./diff.ts";
+import { escapeHtml } from "./html.ts";
+import { setRichText } from "./markdown.ts";
+
+declare const __APP_VERSION__: string;
+
+type PermissionMode = "read-only" | "auto" | "acceptEdits";
+
+interface Settings {
+  model: string;
+  reasoningEffort: string;
+  permissionMode: PermissionMode;
+  permissionCeiling: PermissionMode;
+  maxWaitSeconds: number;
+  renderMarkdown: boolean;
+  revision?: number;
+}
+
+const PERMISSION_MODES: PermissionMode[] = ["read-only", "auto", "acceptEdits"];
+const PERMISSION_MODE_LABELS: Record<PermissionMode, string> = {
+  "read-only": "只读",
+  auto: "自动施工",
+  acceptEdits: "编辑放行",
+};
+function safePermissionMode(value: unknown): PermissionMode {
+  return PERMISSION_MODES.includes(value as PermissionMode) ? (value as PermissionMode) : "auto";
+}
+function permissionModeLabel(value: unknown): string {
+  return PERMISSION_MODE_LABELS[safePermissionMode(value)];
+}
+
+interface JobEvent {
+  ts: string;
+  type: string;
+  text: string;
+}
+
+interface JobPrompt {
+  whipCount: number;
+  text: string;
+  ts: string;
+}
+
+interface ChangedFile {
+  status: string;
+  path: string;
+  fileUri?: string;
+}
+
+type JobStatus = "running" | "completed" | "failed" | "aborted";
+
+interface JobResponse extends JobPrompt {
+  status?: JobStatus;
+  error?: string;
+}
+
+interface RenderedTurns {
+  turns: JobResponse[];
+  markdown: boolean;
+}
+
+interface JobWorkspace {
+  kind: "direct" | "preparing" | "worktree" | "cleaned" | "unavailable";
+  label?: string;
+  shortPath?: string;
+  copyPath?: string;
+}
+
+interface JobSummary {
+  jobId: string;
+  sessionId?: string;
+  agentName: string;
+  worktreePath?: string;
+  workspace?: JobWorkspace;
+  canDelete?: boolean;
+  threadId?: string;
+  title: string;
+  cwd?: string;
+  status: JobStatus;
+  whipCount: number;
+  model: string;
+  reasoningEffort: string;
+  permissionMode: string;
+  modelUsed?: string;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  error?: string;
+  eventCount: number;
+  lastEventText?: string;
+}
+
+interface JobDetail extends JobSummary {
+  events: JobEvent[];
+  prompts?: JobPrompt[];
+  responses?: JobResponse[];
+  diffStat?: string;
+  diffText?: string;
+  changedFiles?: ChangedFile[];
+  isLiveWorktreeDiff?: boolean;
+}
+
+type BoardMessageType = "note" | "contract" | "question" | "blocker" | "handoff" | "review";
+
+interface BoardData {
+  sessionId: string;
+  seq: number;
+  pins: Array<{ key: string; title: string; content: string; updatedBy: string }>;
+  messages: Array<{ id: string; from: string; to: string; type: BoardMessageType; body: string; ts: string }>;
+}
+
+interface SessionSummary {
+  sessionId: string;
+  label: string;
+  jobCount: number;
+  pinCount: number;
+  messageCount: number;
+}
+
+interface Snapshot {
+  version?: string;
+  engine: { state: string; runningJobs: number; lastError?: string };
+  activeSessionId?: string;
+  scope?: "session" | "all";
+  counts?: { session: number; all: number };
+  settings: Settings;
+  jobs: JobSummary[];
+  sessions: SessionSummary[];
+  selectedJob?: JobDetail | null;
+  board: BoardData | null;
+  boardAgentNames: string[];
+}
+
+const ALLOWED_STATUS_CLASS = new Set<JobStatus>(["running", "completed", "failed", "aborted"]);
+const BOARD_TYPES = new Set<BoardMessageType>(["note", "contract", "question", "blocker", "handoff", "review"]);
+const UNBOUND_JOBS_NOTICE = "当前面板尚未绑定到具体会话。可在上方下拉框选择会话，或在对话中派发新任务后自动绑定。";
+const UNBOUND_BOARD_NOTICE = "可在上方下拉框选择会话，查看或留言到该会话的独立黑板。也可在对话中让代理派发任务或刷新监工来绑定。";
+
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.0.0";
+const app = new App({ name: "codebuddy-overseer-monitor", version: APP_VERSION }, {});
+
+let currentHostTheme: "light" | "dark" | null = null;
+const appliedHostStyleKeys = new Set<string>();
+
+function clearHostStyleVariables() {
+  for (const key of appliedHostStyleKeys) {
+    document.documentElement.style.removeProperty(key);
+  }
+  appliedHostStyleKeys.clear();
+}
+
+function applyHostTheme(ctx?: {
+  theme?: "light" | "dark";
+  styles?: { variables?: Record<string, string | undefined> };
+} | null) {
+  const nextTheme = ctx?.theme === "light" || ctx?.theme === "dark" ? ctx.theme : null;
+  if (nextTheme) {
+    if (nextTheme !== currentHostTheme) {
+      clearHostStyleVariables();
+    }
+    currentHostTheme = nextTheme;
+    applyDocumentTheme(nextTheme);
+  }
+  const vars = ctx?.styles?.variables;
+  if (vars && typeof vars === "object") {
+    applyHostStyleVariables(vars);
+    for (const [key, value] of Object.entries(vars)) {
+      if (value !== undefined) appliedHostStyleKeys.add(key);
+    }
+  }
+}
+
+let currentSnapshot: Snapshot | null = null;
+let boundSessionId: string | null = null;
+let hostSessionId: string | null = null;
+let requestedSessionId: string | null = null;
+let sessionDirectory: SessionSummary[] = [];
+let renderedSessionOptions = "";
+let viewScope: "session" | "all" = "session";
+let selectedJobId: string | null = null;
+let renderedJobId: string | null = null;
+let renderedJobWhipCount: number | null = null;
+let renderedWorkspace: JobWorkspace | undefined;
+type DetailTab = "events" | "response" | "diff" | "prompts";
+let activeTab: DetailTab = "events";
+let renderedPrompts: RenderedTurns | null = null;
+let renderedResponses: RenderedTurns | null = null;
+let renderedDiff: { prefix: string; text?: string; stat?: string } | null = null;
+let renderedBoardSignature: string | null = null;
+let promptScrollTop = 0;
+let responseScrollTop = 0;
+let diffScrollTop = 0;
+let diffScrollLeft = 0;
+let settingsCollapsed = false;
+let settingsRevision = 0;
+let savedRevision = 0;
+let confirmedSettingsRevision = -1;
+let confirmedMarkdownRevision = -1;
+let confirmedMarkdown = true;
+let markdownMutationInFlight: boolean | null = null;
+let viewSeq = 0;
+let fetchingSeq = 0;
+let scopePending = true;
+let pendingMutations = 0;
+let pendingDetailRefresh = false;
+let clearingHistory = false;
+let pollTimer: number | null = null;
+let canSendMessage = false;
+let initialized = false;
+let activeView: "jobs" | "board" = "jobs";
+let boardMutation: symbol | null = null;
+const whipDraftByJob = new Map<string, string>();
+const buttonMarkup = new WeakMap<HTMLElement, string>();
+
+const el = {
+  engineDot: document.getElementById("engine-dot")!,
+  engineText: document.getElementById("engine-text")!,
+  engineError: document.getElementById("engine-error")!,
+  btnRefresh: document.getElementById("btn-refresh") as HTMLButtonElement,
+  versionText: document.getElementById("version-text")!,
+  viewJobs: document.getElementById("view-jobs") as HTMLButtonElement,
+  viewBoard: document.getElementById("view-board") as HTMLButtonElement,
+  sessionSelect: document.getElementById("session-select") as HTMLSelectElement,
+  jobsView: document.getElementById("jobs-view")!,
+  boardView: document.getElementById("board-view")!,
+  boardUnbound: document.getElementById("board-unbound")!,
+  boardBound: document.getElementById("board-bound")!,
+  boardPins: document.getElementById("board-pins")!,
+  boardPinsHeading: document.getElementById("board-pins-heading")!,
+  boardMessages: document.getElementById("board-messages")!,
+  boardComposer: document.getElementById("board-composer") as HTMLFormElement,
+  boardBody: document.getElementById("board-body") as HTMLTextAreaElement,
+  boardTarget: document.getElementById("board-target") as HTMLSelectElement,
+  boardType: document.getElementById("board-type") as HTMLSelectElement,
+  boardClear: document.getElementById("btn-board-clear") as HTMLButtonElement,
+  boardConfirmRow: document.getElementById("board-confirm")!,
+  boardCancel: document.getElementById("btn-board-cancel") as HTMLButtonElement,
+  boardConfirm: document.getElementById("btn-board-confirm") as HTMLButtonElement,
+  boardToast: document.getElementById("board-toast")!,
+  markdownStatus: document.getElementById("markdown-status")!,
+  settingsToggle: document.getElementById("settings-toggle") as HTMLButtonElement,
+  settingsSummary: document.getElementById("settings-summary")!,
+  settingsBody: document.getElementById("settings-body")!,
+  inputModel: document.getElementById("input-model") as HTMLInputElement,
+  effortSelect: document.getElementById("effort-select") as HTMLSelectElement,
+  permissionModeSelect: document.getElementById("permission-mode-select") as HTMLSelectElement,
+  permissionCeilingSelect: document.getElementById("permission-ceiling-select") as HTMLSelectElement,
+  btnSaveSettings: document.getElementById("btn-save-settings") as HTMLButtonElement,
+  saveToast: document.getElementById("save-toast")!,
+  scopePills: document.getElementById("scope-pills")!,
+  btnClearHistory: document.getElementById("btn-clear-history") as HTMLButtonElement,
+  jobsList: document.getElementById("jobs-list")!,
+  detailCard: document.getElementById("detail-card")!,
+  detailTitle: document.getElementById("detail-title")!,
+  detailMeta: document.getElementById("detail-meta")!,
+  detailWorkspace: document.getElementById("detail-workspace") as HTMLButtonElement,
+  workspaceMode: document.getElementById("workspace-mode")!,
+  workspacePath: document.getElementById("workspace-path")!,
+  detailThread: document.getElementById("detail-thread")!,
+  btnRefreshDiff: document.getElementById("btn-refresh-diff") as HTMLButtonElement,
+  detailMarkdown: document.getElementById("detail-markdown")!,
+  tabEvents: document.getElementById("tab-events")!,
+  tabResponse: document.getElementById("tab-response")!,
+  tabPrompts: document.getElementById("tab-prompts")!,
+  tabDiff: document.getElementById("tab-diff")!,
+  diffFiles: document.getElementById("diff-files")!,
+  diffNotice: document.getElementById("diff-notice")!,
+  diffContent: document.getElementById("diff-content")!,
+  btnAbortJob: document.getElementById("btn-abort-job") as HTMLButtonElement,
+  btnDeleteJob: document.getElementById("btn-delete-job") as HTMLButtonElement,
+  whipBox: document.getElementById("whip-box")!,
+  whipNote: document.getElementById("whip-note") as HTMLTextAreaElement,
+  whipToast: document.getElementById("whip-toast")!,
+  btnSendWhip: document.getElementById("btn-send-whip") as HTMLButtonElement,
+};
+
+let draftSettings: Settings = {
+  model: "",
+  reasoningEffort: "",
+  permissionMode: "auto",
+  permissionCeiling: "auto",
+  maxWaitSeconds: 25,
+  renderMarkdown: true,
+};
+const markdownButtons = document.querySelectorAll<HTMLButtonElement>("button[data-markdown]");
+
+function isSettingsDirty(): boolean {
+  return settingsRevision !== savedRevision;
+}
+
+function fmtDuration(startIso: string, endIso?: string): string {
+  const s = Date.parse(startIso);
+  const e = endIso ? Date.parse(endIso) : Date.now();
+  if (Number.isNaN(s) || Number.isNaN(e)) return "";
+  const sec = Math.max(0, Math.round((e - s) / 1000));
+  if (sec < 60) return `${sec}s`;
+  return `${Math.floor(sec / 60)}m${sec % 60}s`;
+}
+
+function fmtTime(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toTimeString().slice(0, 8);
+}
+
+function safeStatus(status: string): JobStatus {
+  return ALLOWED_STATUS_CLASS.has(status as JobStatus) ? (status as JobStatus) : "failed";
+}
+
+function statusLabel(status: JobStatus): string {
+  switch (status) {
+    case "running":
+      return "施工中";
+    case "completed":
+      return "已完成";
+    case "failed":
+      return "失败";
+    case "aborted":
+      return "已中止";
+  }
+}
+
+function showToast(node: HTMLElement, msg: string, isErr = false) {
+  node.textContent = msg;
+  node.classList.toggle("err", isErr);
+  if (msg) {
+    window.setTimeout(() => {
+      if (node.textContent === msg) node.textContent = "";
+    }, 3200);
+  }
+}
+
+function setButtonList(node: HTMLElement, html: string, key: string): boolean {
+  if (buttonMarkup.get(node) === html) return false;
+  const focused = document.activeElement;
+  const focusKey = focused && node.contains(focused) ? focused.getAttribute(key) : null;
+  node.innerHTML = html;
+  buttonMarkup.set(node, html);
+  if (focusKey !== null) {
+    Array.from(node.querySelectorAll<HTMLButtonElement>(`button[${key}]`))
+      .find((button) => button.getAttribute(key) === focusKey)?.focus({ preventScroll: true });
+  }
+  return true;
+}
+
+function syncSettingsUi() {
+  if (document.activeElement !== el.inputModel) el.inputModel.value = draftSettings.model;
+  if (document.activeElement !== el.effortSelect) el.effortSelect.value = draftSettings.reasoningEffort;
+  el.permissionModeSelect.value = draftSettings.permissionMode;
+  el.permissionCeilingSelect.value = draftSettings.permissionCeiling;
+  const summaryText = `${draftSettings.model || "默认模型"} · ${draftSettings.reasoningEffort || "默认强度"} · ${permissionModeLabel(draftSettings.permissionMode)}`;
+  el.settingsSummary.textContent = summaryText;
+  el.settingsSummary.title = summaryText;
+}
+
+function markdownEnabled(): boolean {
+  return markdownMutationInFlight ?? confirmedMarkdown;
+}
+
+function applyMarkdownSettings(settings: Settings) {
+  const revision = settings.revision ?? 0;
+  if (revision >= confirmedMarkdownRevision) {
+    confirmedMarkdownRevision = revision;
+    confirmedMarkdown = settings.renderMarkdown !== false;
+  }
+}
+
+function syncMarkdownUi() {
+  const markdown = markdownEnabled();
+  for (const button of markdownButtons) {
+    const active = (button.dataset.markdown === "true") === markdown;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+    button.setAttribute("aria-disabled", String(markdownMutationInFlight !== null));
+  }
+}
+
+function refreshMarkdownDisplay() {
+  syncMarkdownUi();
+  renderBoard(currentSnapshot);
+  if (renderedPrompts) renderTurnList("prompts", renderedPrompts.turns);
+  if (renderedResponses) renderTurnList("response", renderedResponses.turns);
+}
+
+function updateScopeUi(counts?: { session: number; all: number }) {
+  el.scopePills.querySelectorAll<HTMLButtonElement>(".scope-btn").forEach((btn) => {
+    const sc = btn.dataset.scope as "session" | "all";
+    const active = sc === viewScope;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+    if (sc === "session") {
+      btn.textContent = !boundSessionId ? "当前会话 (未绑定)" : counts ? `当前会话 (${counts.session})` : "当前会话";
+    } else {
+      btn.textContent = counts ? `全部历史 (${counts.all})` : "全部历史";
+    }
+  });
+}
+
+function renderSessionPicker() {
+  const options = sessionDirectory.map(({ sessionId, label, jobCount, pinCount, messageCount }) => ({
+    id: sessionId,
+    text: `${label} · ${jobCount}任务 / ${pinCount + messageCount}黑板`,
+  }));
+  if (!boundSessionId) {
+    options.unshift({ id: "", text: "选择会话（未绑定）..." });
+  } else if (!options.some(({ id }) => id === boundSessionId)) {
+    options.unshift({ id: boundSessionId, text: boundSessionId.slice(0, 12) });
+  }
+  const signature = JSON.stringify(options);
+  if (renderedSessionOptions !== signature) {
+    el.sessionSelect.replaceChildren(...options.map(({ id, text }) => {
+      const option = new Option(text, id);
+      option.disabled = id === "";
+      return option;
+    }));
+    renderedSessionOptions = signature;
+  }
+  el.sessionSelect.value = boundSessionId ?? "";
+}
+
+function scopeArgs(): Record<string, string> {
+  return {
+    scope: viewScope,
+    ...(boundSessionId ? { session_id: boundSessionId } : {}),
+  };
+}
+
+function jobActionArgs(jobId: string): Record<string, string> {
+  const unscopedHistoryJob = viewScope === "all" && !currentSnapshot?.selectedJob?.sessionId;
+  return unscopedHistoryJob ? { scope: "all", job_id: jobId } : { ...scopeArgs(), job_id: jobId };
+}
+
+function updateClearHistoryButton() {
+  el.btnClearHistory.disabled = clearingHistory || scopePending ||
+    !currentSnapshot?.jobs.some((j) =>
+      j.canDelete ?? (j.status !== "running" && !j.worktreePath && j.workspace?.kind !== "worktree")
+    );
+}
+
+function switchView(view: "jobs" | "board") {
+  const switchedView = view !== activeView;
+  if (switchedView && activeView === "jobs" && renderedJobId) {
+    if (activeTab === "response") responseScrollTop = el.tabResponse.scrollTop;
+    if (activeTab === "prompts") promptScrollTop = el.tabPrompts.scrollTop;
+    if (activeTab === "diff") {
+      diffScrollTop = el.diffContent.scrollTop;
+      diffScrollLeft = el.diffContent.scrollLeft;
+    }
+  }
+  activeView = view;
+  el.jobsView.hidden = view !== "jobs";
+  el.boardView.hidden = view !== "board";
+  if (switchedView && view === "jobs") {
+    if (activeTab === "response") el.tabResponse.scrollTop = responseScrollTop;
+    if (activeTab === "prompts") el.tabPrompts.scrollTop = promptScrollTop;
+    if (activeTab === "diff") el.diffContent.scrollTo(diffScrollLeft, diffScrollTop);
+  }
+  for (const [button, active] of [[el.viewJobs, view === "jobs"], [el.viewBoard, view === "board"]] as const) {
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+  const needsSnapshot = view === "board"
+    ? Boolean(boundSessionId)
+    : switchedView && (activeTab === "prompts" || activeTab === "response");
+  if (needsSnapshot && initialized) {
+    if (!pendingMutations) {
+      void fetchSnapshot(false);
+    } else if (view === "jobs") {
+      pendingDetailRefresh = true;
+    }
+  }
+}
+
+function renderBoard(snap: Snapshot | null) {
+  const board = boundSessionId && snap?.board?.sessionId === boundSessionId ? snap.board : null;
+  el.viewBoard.textContent = board ? `协作黑板 (${board.messages.length})` : "协作黑板";
+  el.boardUnbound.hidden = Boolean(board);
+  el.boardBound.hidden = !board;
+  if (!board) {
+    el.boardUnbound.textContent = boundSessionId
+      ? "正在加载当前会话的黑板…"
+      : UNBOUND_BOARD_NOTICE;
+    return;
+  }
+
+  const targets = [...new Set(["all", "overseer", ...(snap?.boardAgentNames ?? [])])];
+  const selectedTarget = el.boardTarget.value;
+  if (selectedTarget && !targets.includes(selectedTarget) && document.activeElement === el.boardTarget) {
+    targets.push(selectedTarget);
+  }
+  const options = targets.map((target) => `<option value="${escapeHtml(target)}">@${escapeHtml(target)}</option>`).join("");
+  if (buttonMarkup.get(el.boardTarget) !== options) {
+    el.boardTarget.innerHTML = options;
+    el.boardTarget.value = targets.includes(selectedTarget) ? selectedTarget : "all";
+    buttonMarkup.set(el.boardTarget, options);
+  }
+
+  const markdown = markdownEnabled();
+  const signature = JSON.stringify([board.sessionId, markdown, board.pins, board.messages]);
+  if (signature === renderedBoardSignature) return;
+  renderedBoardSignature = signature;
+
+  const focusedUnpin = el.boardPins.contains(document.activeElement);
+  setButtonList(el.boardPins, board.pins.map((pin) => `
+    <article class="board-entry">
+      <div class="board-entry-head">
+        <strong>${escapeHtml(pin.title)}</strong>
+        <code class="board-meta">${escapeHtml(pin.key)}</code>
+        <span class="board-meta">· ${escapeHtml(pin.updatedBy)}</span>
+        <button type="button" class="soft" data-pin-key="${escapeHtml(pin.key)}" aria-label="取消置顶 ${escapeHtml(pin.title)}">取消置顶</button>
+      </div>
+      <div class="board-text"></div>
+    </article>`).join("") || '<p class="empty">暂无置顶契约</p>', "data-pin-key");
+  if (focusedUnpin && !el.boardPins.contains(document.activeElement)) el.boardPinsHeading.focus({ preventScroll: true });
+  el.boardPins.querySelectorAll<HTMLElement>(".board-text").forEach((node, index) => {
+    setRichText(node, board.pins[index].content, markdown);
+  });
+
+  const messages = board.messages.map((message) => {
+    const type = BOARD_TYPES.has(message.type) ? message.type : "note";
+    const time = new Date(message.ts);
+    return `<article class="board-entry">
+      <div class="board-entry-head">
+        <span class="badge board-role">${escapeHtml(message.from)}</span>
+        <span class="board-meta">→ @${escapeHtml(message.to)}</span>
+        <span class="badge board-type ${type}">${type}</span>
+        <time class="board-meta" datetime="${escapeHtml(message.ts)}">${escapeHtml(time.toLocaleString())}</time>
+      </div>
+      <div class="board-text"></div>
+    </article>`;
+  }).join("") || '<p class="empty">暂无留言</p>';
+  if (buttonMarkup.get(el.boardMessages) !== messages) {
+    el.boardMessages.innerHTML = messages;
+    buttonMarkup.set(el.boardMessages, messages);
+  }
+  el.boardMessages.querySelectorAll<HTMLElement>(".board-text").forEach((node, index) => {
+    setRichText(node, board.messages[index].body, markdown);
+  });
+}
+
+function renderVersion(snap: Snapshot | null) {
+  const v = snap?.version || APP_VERSION;
+  el.versionText.textContent = "v" + v.replace(/^v/, "");
+}
+
+function workspaceBadge(workspace?: JobWorkspace) {
+  if (!workspace?.label) return "";
+  const { kind, label, copyPath, shortPath } = workspace;
+  if (kind === "unavailable") return "";
+  const prefix = {
+    direct: "",
+    worktree: "wt · ",
+    preparing: "wt 准备中 · ",
+    cleaned: "wt(已清理) · ",
+  }[kind];
+  const cssClass = kind === "direct" || kind === "cleaned" ? " badge-ws" : " badge-wt";
+  return `<span class="badge meta${cssClass}" title="${escapeHtml(copyPath || shortPath || label)}">${prefix}${escapeHtml(label)}</span>`;
+}
+
+function renderDetailWorkspace(workspace?: JobWorkspace, switchedJob = false) {
+  if (!switchedJob && renderedWorkspace?.kind === workspace?.kind &&
+      renderedWorkspace?.shortPath === workspace?.shortPath && renderedWorkspace?.copyPath === workspace?.copyPath) return;
+  renderedWorkspace = workspace;
+  el.detailWorkspace.hidden = !workspace;
+  if (!workspace) return;
+
+  const mode = {
+    direct: "工作区",
+    worktree: "Worktree",
+    preparing: "Worktree (准备中)",
+    cleaned: "Worktree (已清理)",
+    unavailable: "工作区不可用",
+  }[workspace.kind];
+  el.workspaceMode.textContent = workspace.shortPath ? `${mode} · ` : mode;
+  el.workspacePath.textContent = workspace.shortPath || "";
+  el.detailWorkspace.disabled = !workspace.copyPath;
+  el.detailWorkspace.title = workspace.copyPath ? `${workspace.copyPath}\n点击复制路径` : "";
+}
+
+function renderSnapshot(snap: Snapshot) {
+  if (viewScope === "all" && boundSessionId && !snap.activeSessionId && snap.counts && currentSnapshot?.counts) {
+    snap = {
+      ...snap,
+      counts: { ...snap.counts, session: currentSnapshot.counts.session },
+      board: currentSnapshot.board,
+      boardAgentNames: currentSnapshot.boardAgentNames,
+    };
+  }
+  currentSnapshot = snap;
+  renderVersion(snap);
+  applyMarkdownSettings(snap.settings);
+  syncMarkdownUi();
+  sessionDirectory = snap.sessions;
+  renderSessionPicker();
+  renderBoard(snap);
+
+  el.engineDot.className = "dot";
+  if (snap.engine.runningJobs > 0) {
+    el.engineDot.classList.add("busy");
+    el.engineText.textContent = `施工中 · ${snap.engine.runningJobs}`;
+  } else if (snap.engine.state === "starting") {
+    el.engineDot.classList.add("busy");
+    el.engineText.textContent = "刷新中";
+  } else if (snap.engine.state === "error") {
+    el.engineDot.classList.add("error");
+    el.engineText.textContent = "异常";
+  } else {
+    if (snap.engine.state === "ready") el.engineDot.classList.add("ready");
+    el.engineText.textContent = "待命";
+  }
+
+  if (snap.engine.lastError) {
+    el.engineError.style.display = "block";
+    el.engineError.textContent = snap.engine.lastError;
+  } else {
+    el.engineError.style.display = "none";
+    el.engineError.textContent = "";
+  }
+
+  if (!isSettingsDirty()) {
+    draftSettings = { ...snap.settings };
+  }
+  syncSettingsUi();
+
+  updateScopeUi(snap.counts);
+  updateClearHistoryButton();
+
+  if (!selectedJobId || (snap.selectedJob?.jobId !== selectedJobId && !snap.jobs.some((j) => j.jobId === selectedJobId))) {
+    selectedJobId = snap.selectedJob?.jobId ?? null;
+  }
+
+  if (snap.jobs.length === 0) {
+    renderedJobId = null;
+    renderedJobWhipCount = null;
+    const emptyMsg =
+      viewScope === "session"
+        ? boundSessionId
+          ? "当前会话暂无派活记录。在对话里说「让 CodeBuddy 做 xxx」即可派发，或切到「全部历史」查看以往任务。"
+          : UNBOUND_JOBS_NOTICE
+        : "暂无派活记录。在对话里说「让 CodeBuddy 做 xxx」即可派发。";
+    setButtonList(el.jobsList, `<div class="empty">${emptyMsg}</div>`, "data-job-id");
+    el.detailCard.style.display = "none";
+    return;
+  }
+
+  const jobsHtml = snap.jobs
+    .map((j) => {
+      const st = safeStatus(j.status);
+      const sel = j.jobId === selectedJobId ? "selected" : "";
+      const whipBadge =
+        j.whipCount > 0 ? `<span class="badge whip">第 ${j.whipCount} 鞭</span>` : "";
+      const dur = fmtDuration(j.startedAt, j.finishedAt);
+      return `
+        <button type="button" class="job-item ${sel}" data-job-id="${escapeHtml(j.jobId)}" aria-current="${j.jobId === selectedJobId ? "true" : "false"}">
+          <div class="job-top">
+            <span class="job-title">${escapeHtml(j.title)}</span>
+            <span class="badge ${st}">${statusLabel(st)}</span>
+          </div>
+          <div class="badges">
+            <span class="badge board-role">${escapeHtml(j.agentName)}</span>
+            <span class="badge meta">${escapeHtml(j.modelUsed || j.model || "默认模型")}${j.reasoningEffort ? " · " + escapeHtml(j.reasoningEffort) : ""}</span>
+            <span class="badge meta">${escapeHtml(permissionModeLabel(j.permissionMode))}</span>
+            ${workspaceBadge(j.workspace)}
+            ${whipBadge}
+            <span class="badge meta">${escapeHtml(dur)}</span>
+          </div>
+        </button>`;
+    })
+    .join("");
+
+  if (setButtonList(el.jobsList, jobsHtml, "data-job-id")) {
+    el.jobsList.querySelectorAll<HTMLButtonElement>(".job-item").forEach((item) => {
+      item.addEventListener("click", () => {
+        const id = item.dataset.jobId;
+        if (id && id !== selectedJobId) {
+          selectJob(id, currentSnapshot?.jobs.find((job) => job.jobId === id)?.sessionId);
+        }
+      });
+    });
+  }
+
+  const detail = snap.selectedJob;
+  if (!detail || (selectedJobId && detail.jobId !== selectedJobId)) {
+    el.detailCard.style.display = "none";
+    if (renderedJobId) resetDetailContent();
+    renderedJobId = null;
+    renderedJobWhipCount = null;
+    return;
+  }
+
+  const switchedJob = renderedJobId !== detail.jobId;
+  renderedJobId = detail.jobId;
+  renderedJobWhipCount = detail.whipCount ?? null;
+  el.btnAbortJob.disabled = false;
+  el.btnDeleteJob.disabled = false;
+
+  const detailStatus = safeStatus(detail.status);
+  el.detailCard.style.display = "flex";
+  el.detailTitle.textContent = detail.title;
+  const detailModel = detail.modelUsed || detail.model || "默认模型";
+  el.detailMeta.textContent = `${detail.agentName} · ${statusLabel(detailStatus)} · ${permissionModeLabel(detail.permissionMode)} · ${detailModel} · ${fmtDuration(detail.startedAt, detail.finishedAt)}`;
+  el.detailThread.textContent = detail.threadId ? detail.threadId.slice(0, 14) : detail.jobId;
+  renderDetailWorkspace(detail.workspace, switchedJob);
+
+  if (switchedJob) {
+    resetDetailContent();
+    el.whipNote.value = whipDraftByJob.get(detail.jobId) || "";
+    el.btnSendWhip.disabled = false;
+  }
+
+  if (detail.events.length === 0) {
+    el.tabEvents.innerHTML = '<div style="color:var(--ink-3)">等待实时事件流...</div>';
+  } else {
+    const nearBottom =
+      el.tabEvents.scrollHeight - el.tabEvents.scrollTop - el.tabEvents.clientHeight < 40;
+    el.tabEvents.innerHTML = detail.events
+      .map(
+        (ev) =>
+          `<div class="event-line"><span class="event-time">${escapeHtml(fmtTime(ev.ts))}</span><span class="event-type">${escapeHtml(ev.type)}</span><span class="event-msg">${escapeHtml(ev.text)}</span></div>`
+      )
+      .join("");
+    if (nearBottom) {
+      el.tabEvents.scrollTop = el.tabEvents.scrollHeight;
+    }
+  }
+
+  const prompts = detail.prompts ?? renderedPrompts?.turns;
+  const responses = detail.responses ?? renderedResponses?.turns;
+  if (prompts) renderTurnList("prompts", prompts);
+  if (responses) renderTurnList("response", responses);
+
+  const files = detail.changedFiles || [];
+  const filesHtml = files.map((f) =>
+    `<button type="button" class="file-pill ${fileStatusClass(f.status)}" data-uri="${escapeHtml(f.fileUri || "")}" title="点击打开文件">${escapeHtml(f.status)} ${escapeHtml(f.path)}</button>`
+  ).join("");
+  if (setButtonList(el.diffFiles, filesHtml, "data-uri")) {
+    el.diffFiles.querySelectorAll<HTMLButtonElement>(".file-pill").forEach((pill) => {
+      pill.addEventListener("click", async () => {
+        const uri = pill.dataset.uri;
+        if (!uri) return;
+        try {
+          const res = await app.request(
+            {
+              method: "com.google.antigravity/toggle-aux-pane",
+              params: { tabType: "fileView", uri },
+            },
+            z.object({ isError: z.boolean().optional() }).passthrough()
+          );
+          if (res?.isError) {
+            showToast(el.whipToast, "当前视图不支持直接打开文件标签页", true);
+          }
+        } catch {
+          showToast(el.whipToast, "当前视图不支持直接打开文件标签页", true);
+        }
+      });
+    });
+  }
+  renderJobDiff(detail);
+
+  el.btnAbortJob.style.display = detailStatus === "running" ? "inline-block" : "none";
+  el.btnDeleteJob.style.display = detailStatus === "running" || detail.worktreePath ? "none" : "inline-block";
+  el.whipBox.style.display = canSendMessage && detail.threadId ? "flex" : "none";
+}
+
+function resetDetailContent() {
+  renderedPrompts = renderedResponses = renderedDiff = null;
+  el.diffNotice.hidden = true;
+  promptScrollTop = responseScrollTop = diffScrollTop = diffScrollLeft = 0;
+  for (const node of [el.tabPrompts, el.tabResponse, el.diffContent]) {
+    node.replaceChildren();
+    node.scrollTop = 0;
+  }
+  el.diffContent.scrollLeft = 0;
+}
+
+function renderJobDiff(detail: JobDetail) {
+  const prefix = detail.isLiveWorktreeDiff ? `${LIVE_DIFF_HEADER}\n` : "";
+  const { diffText: text, diffStat: stat } = detail;
+  if (renderedDiff?.prefix === prefix && renderedDiff.text === text && renderedDiff.stat === stat) return;
+  renderedDiff = { prefix, text, stat };
+  const visible = activeView === "jobs" && !el.tabDiff.hidden;
+  if (visible) {
+    diffScrollTop = el.diffContent.scrollTop;
+    diffScrollLeft = el.diffContent.scrollLeft;
+  }
+  const diff = text || stat;
+  el.diffNotice.hidden = !(diff?.startsWith(DIFF_TRUNCATION_PREFIX) || diff?.includes(`\n${DIFF_TRUNCATION_PREFIX}`));
+  el.diffContent.innerHTML = diff
+    ? `<div class="diff-lines">${renderDiff(prefix + diff)}</div>`
+    : '<div class="diff-empty">（当前工作目录暂无 git diff 改动，或非 git 仓库）</div>';
+  if (visible) el.diffContent.scrollTo(diffScrollLeft, diffScrollTop);
+}
+
+function renderTurnList(tab: "prompts" | "response", turns: JobResponse[]) {
+  const response = tab === "response";
+  const node = response ? el.tabResponse : el.tabPrompts;
+  const previous = response ? renderedResponses : renderedPrompts;
+  const markdown = markdownEnabled();
+  if (previous?.markdown === markdown && previous.turns.length === turns.length && turns.every((turn, index) => {
+    const prev = previous.turns[index];
+    return turn.whipCount === prev.whipCount && turn.text === prev.text && turn.ts === prev.ts &&
+      turn.status === prev.status && turn.error === prev.error;
+  })) return;
+
+  const visible = activeView === "jobs" && !node.hidden;
+  const scrollTop = visible ? node.scrollTop : response ? responseScrollTop : promptScrollTop;
+  const latest = turns.at(-1);
+  const previousLatest = previous?.turns.at(-1);
+  const followStream = visible && response && previousLatest && latest?.status === "running" &&
+    Boolean(latest.text) && (latest.whipCount !== previousLatest.whipCount || latest.text !== previousLatest.text) &&
+    node.scrollHeight - scrollTop - node.clientHeight < 40;
+  const content = document.createDocumentFragment();
+  if (!turns.length) {
+    const hint = document.createElement("p");
+    hint.className = "empty";
+    hint.textContent = response ? "（CodeBuddy 尚未返回回复）" : "（该历史任务早于派活指令记录功能，暂无已保存的派活内容）";
+    content.append(hint);
+  }
+  for (const turn of turns) {
+    const entry = document.createElement("article");
+    entry.className = "prompt-entry";
+    const header = document.createElement("header");
+    header.className = "prompt-header";
+    const label = document.createElement("strong");
+    label.textContent = turn.whipCount === 0
+      ? (response ? "初始回复" : "初始派活")
+      : `第 ${turn.whipCount} 鞭${response ? "回复" : "返工"}`;
+    header.append(label);
+    const { status } = turn;
+    if (status === "running" || status === "failed" || status === "aborted") {
+      const badge = document.createElement("span");
+      badge.className = `badge ${status}`;
+      badge.textContent = statusLabel(status);
+      header.append(badge);
+    }
+    const time = document.createElement("time");
+    time.dateTime = turn.ts;
+    time.textContent = new Date(turn.ts).toLocaleString();
+    header.append(time);
+    entry.append(header);
+    if (turn.error) {
+      const error = document.createElement("div");
+      error.className = "response-error";
+      error.textContent = `错误：${turn.error}`;
+      entry.append(error);
+    }
+    const body = document.createElement("div");
+    body.className = "prompt-text";
+    setRichText(body, turn.text, markdown);
+    entry.append(body);
+    content.append(entry);
+  }
+  node.replaceChildren(content);
+  if (visible) node.scrollTop = followStream ? node.scrollHeight : scrollTop;
+  const state = { turns, markdown };
+  if (response) {
+    renderedResponses = state;
+    responseScrollTop = visible ? node.scrollTop : scrollTop;
+  } else {
+    renderedPrompts = state;
+    promptScrollTop = visible ? node.scrollTop : scrollTop;
+  }
+}
+
+function updateActiveTab() {
+  document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((b) => {
+    const active = b.dataset.tab === activeTab;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
+  });
+  el.tabEvents.style.display = activeTab === "events" ? "block" : "none";
+  const responseHidden = activeTab !== "response";
+  if (el.tabResponse.hidden !== responseHidden) {
+    if (responseHidden && renderedJobId) responseScrollTop = el.tabResponse.scrollTop;
+    el.tabResponse.hidden = responseHidden;
+    if (!responseHidden) el.tabResponse.scrollTop = responseScrollTop;
+  }
+  const promptsHidden = activeTab !== "prompts";
+  if (el.tabPrompts.hidden !== promptsHidden) {
+    if (promptsHidden && renderedJobId) promptScrollTop = el.tabPrompts.scrollTop;
+    el.tabPrompts.hidden = promptsHidden;
+    if (!promptsHidden) el.tabPrompts.scrollTop = promptScrollTop;
+  }
+  const diffHidden = activeTab !== "diff";
+  if (el.tabDiff.hidden !== diffHidden) {
+    if (diffHidden && renderedJobId) {
+      diffScrollTop = el.diffContent.scrollTop;
+      diffScrollLeft = el.diffContent.scrollLeft;
+    }
+    el.tabDiff.hidden = diffHidden;
+    if (!diffHidden) el.diffContent.scrollTo(diffScrollLeft, diffScrollTop);
+  }
+  el.btnRefreshDiff.hidden = diffHidden;
+  el.detailMarkdown.hidden = responseHidden && promptsHidden;
+}
+
+function scheduleNextPoll(ms: number) {
+  if (pollTimer !== null) window.clearTimeout(pollTimer);
+  pollTimer = window.setTimeout(() => {
+    pollTimer = null;
+    if (!pendingMutations) void fetchSnapshot(false);
+  }, ms);
+}
+
+function beginViewRequest(): number {
+  if (pollTimer !== null) window.clearTimeout(pollTimer);
+  pollTimer = null;
+  return ++viewSeq;
+}
+
+type SnapshotResult = {
+  isError?: boolean;
+  structuredContent?: Snapshot;
+  content?: Array<{ text?: string }>;
+};
+
+function applySnapshot(seq: number, snap?: Snapshot) {
+  if (seq !== viewSeq || !snap || snap.scope !== viewScope) return;
+  if (snap.activeSessionId && snap.activeSessionId !== boundSessionId) return;
+  if (viewScope === "session" && (snap.activeSessionId ?? null) !== boundSessionId) return;
+  if (snap.board && snap.board.sessionId !== boundSessionId) return;
+  scopePending = false;
+  renderSnapshot(snap);
+}
+
+function resetScopeView() {
+  scopePending = true;
+  pendingDetailRefresh = false;
+  selectedJobId = null;
+  renderedJobId = null;
+  renderedJobWhipCount = null;
+  resetDetailContent();
+  el.detailCard.style.display = "none";
+  const notice = viewScope === "session" && !boundSessionId ? UNBOUND_JOBS_NOTICE : "";
+  setButtonList(el.jobsList, notice ? `<div class="empty">${notice}</div>` : "", "data-job-id");
+  updateClearHistoryButton();
+  updateScopeUi();
+}
+
+function setHostSessionId(sessionId: string) {
+  if (hostSessionId === sessionId) return;
+  hostSessionId = sessionId;
+}
+
+function resetSessionBinding(sessionId: string | null, jobId: string | null = null, scope: "session" | "all" = "session") {
+  beginViewRequest();
+  boundSessionId = sessionId;
+  currentSnapshot = null;
+  viewScope = scope;
+  resetScopeView();
+  selectedJobId = jobId;
+  activeTab = "events";
+  updateActiveTab();
+  el.tabEvents.replaceChildren();
+  setButtonList(el.diffFiles, "", "data-uri");
+  el.whipNote.value = "";
+  el.whipToast.textContent = "";
+  el.btnSendWhip.disabled = false;
+  boardMutation = null;
+  el.boardComposer.removeAttribute("aria-busy");
+  el.boardBody.value = "";
+  el.boardType.value = "note";
+  el.boardTarget.value = "all";
+  el.boardConfirmRow.hidden = true;
+  el.boardClear.setAttribute("aria-expanded", "false");
+  el.boardToast.textContent = "";
+  setButtonList(el.boardPins, "", "data-pin-key");
+  el.boardMessages.replaceChildren();
+  renderedBoardSignature = null;
+  buttonMarkup.delete(el.boardMessages);
+  renderSessionPicker();
+  renderBoard(null);
+}
+
+function selectJob(jobId: string, jobSessionId?: string) {
+  if (viewScope === "all" && jobSessionId && jobSessionId !== boundSessionId) {
+    resetSessionBinding(jobSessionId, jobId, "all");
+  } else if (jobId !== selectedJobId) {
+    selectedJobId = jobId;
+    renderedJobId = null;
+    renderedJobWhipCount = null;
+    resetDetailContent();
+    el.detailCard.style.display = "none";
+  }
+  if (initialized) void fetchSnapshot(false);
+}
+
+async function mutateSnapshot(
+  name: string,
+  args: Record<string, unknown>,
+  onResult?: (res: SnapshotResult, current: boolean) => void
+) {
+  const seq = beginViewRequest();
+  pendingMutations += 1;
+  try {
+    const res = await app.callServerTool({ name, arguments: args }) as SnapshotResult;
+    onResult?.(res, seq === viewSeq);
+    applySnapshot(seq, res.structuredContent);
+    return seq === viewSeq ? res : undefined;
+  } catch (error) {
+    if (seq === viewSeq) throw error;
+  } finally {
+    pendingMutations -= 1;
+    if (!pendingMutations && fetchingSeq !== viewSeq) {
+      const nextMs = pendingDetailRefresh || seq !== viewSeq ? 0 : 1500;
+      pendingDetailRefresh = false;
+      scheduleNextPoll(nextMs);
+    }
+  }
+}
+
+async function fetchSnapshot(refreshGit = false) {
+  const reqSeq = beginViewRequest();
+  pendingDetailRefresh = false;
+  fetchingSeq = reqSeq;
+  const requestedJobId = selectedJobId;
+  let nextMs = 4500;
+  try {
+    const res = (await app.callServerTool({
+      name: "app_get_snapshot",
+      arguments: {
+        ...scopeArgs(),
+        ...(requestedJobId ? { job_id: requestedJobId } : {}),
+        ...(refreshGit ? { refresh_git: true } : {}),
+        ...(activeView === "jobs" && activeTab === "prompts" ? { include_prompts: true } : {}),
+        ...(activeView === "jobs" && activeTab === "response" ? { include_responses: true } : {}),
+      },
+    })) as SnapshotResult;
+
+    // Discard stale responses from earlier polls or old selections
+    if (reqSeq !== viewSeq) return;
+
+    if (res?.isError || !res?.structuredContent) {
+      if (currentSnapshot) currentSnapshot = { ...currentSnapshot, board: null, boardAgentNames: [] };
+      renderBoard(null);
+      el.engineDot.className = "dot error";
+      el.engineText.textContent = "拉取失败";
+      return;
+    }
+
+    const snap = res.structuredContent;
+    // An unbound request can resolve to a session when the host supplies conversation metadata.
+    if (!boundSessionId && snap.activeSessionId &&
+        (!requestedSessionId || snap.activeSessionId === requestedSessionId)) {
+      setHostSessionId(snap.activeSessionId);
+      resetSessionBinding(snap.activeSessionId);
+      void fetchSnapshot(false);
+      return;
+    }
+    applySnapshot(reqSeq, snap);
+    nextMs = snap.engine.runningJobs > 0 || (activeView === "board" && boundSessionId) ? 1500 : 4500;
+  } catch {
+    if (reqSeq !== viewSeq) return;
+    el.engineDot.className = "dot error";
+    el.engineText.textContent = "连接断开";
+  } finally {
+    if (fetchingSeq === reqSeq) fetchingSeq = 0;
+    if (reqSeq === viewSeq) {
+      scheduleNextPoll(nextMs);
+    }
+  }
+}
+
+async function changeBoard(name: string, args: Record<string, string>, onSuccess?: () => void) {
+  const sessionId = boundSessionId;
+  if (!sessionId || boardMutation) return;
+  const mutation = Symbol();
+  boardMutation = mutation;
+  el.boardComposer.setAttribute("aria-busy", "true");
+  try {
+    await mutateSnapshot(name, { ...args, session_id: sessionId }, (result) => {
+      if (boardMutation !== mutation) return;
+      if (result.isError) {
+        showToast(el.boardToast, result.content?.[0]?.text || "黑板操作失败", true);
+      } else {
+        onSuccess?.();
+        showToast(el.boardToast, "黑板已更新");
+      }
+    });
+  } catch (error) {
+    if (boardMutation === mutation) showToast(el.boardToast, String(error), true);
+  } finally {
+    if (boardMutation === mutation) {
+      boardMutation = null;
+      el.boardComposer.removeAttribute("aria-busy");
+      if (!pendingMutations) void fetchSnapshot(false);
+    }
+  }
+}
+
+function setBoardClearConfirmation(open: boolean) {
+  el.boardConfirmRow.hidden = !open;
+  el.boardClear.setAttribute("aria-expanded", String(open));
+  (open ? el.boardCancel : el.boardClear).focus();
+}
+
+el.viewJobs.addEventListener("click", () => switchView("jobs"));
+el.viewBoard.addEventListener("click", () => switchView("board"));
+el.sessionSelect.addEventListener("change", () => {
+  const sessionId = el.sessionSelect.value;
+  if (!sessionId || sessionId === boundSessionId) return;
+  resetSessionBinding(sessionId);
+  void fetchSnapshot(false);
+});
+el.boardComposer.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const draft = el.boardBody.value;
+  if (!draft.trim()) {
+    showToast(el.boardToast, "请输入留言", true);
+    el.boardBody.focus();
+    return;
+  }
+  void changeBoard("app_board_post", {
+    body: draft,
+    to: el.boardTarget.value,
+    type: el.boardType.value,
+  }, () => {
+    if (el.boardBody.value === draft) el.boardBody.value = "";
+  });
+});
+el.boardPins.addEventListener("click", (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-pin-key]");
+  if (button?.dataset.pinKey) void changeBoard("app_board_unpin", { key: button.dataset.pinKey });
+});
+el.boardClear.addEventListener("click", () => setBoardClearConfirmation(el.boardConfirmRow.hidden));
+el.boardCancel.addEventListener("click", () => setBoardClearConfirmation(false));
+el.boardConfirm.addEventListener("click", () => {
+  setBoardClearConfirmation(false);
+  void changeBoard("app_board_clear", {});
+});
+
+el.settingsToggle.addEventListener("click", () => {
+  settingsCollapsed = !settingsCollapsed;
+  el.settingsBody.classList.toggle("collapsed", settingsCollapsed);
+  el.settingsToggle.setAttribute("aria-expanded", String(!settingsCollapsed));
+});
+
+el.inputModel.addEventListener("input", () => {
+  draftSettings.model = el.inputModel.value;
+  settingsRevision += 1;
+  syncSettingsUi();
+});
+
+el.effortSelect.addEventListener("change", () => {
+  draftSettings.reasoningEffort = el.effortSelect.value;
+  settingsRevision += 1;
+  syncSettingsUi();
+});
+
+el.permissionModeSelect.addEventListener("change", () => {
+  draftSettings.permissionMode = safePermissionMode(el.permissionModeSelect.value);
+  settingsRevision += 1;
+  syncSettingsUi();
+});
+
+el.permissionCeilingSelect.addEventListener("change", () => {
+  draftSettings.permissionCeiling = safePermissionMode(el.permissionCeilingSelect.value);
+  settingsRevision += 1;
+  syncSettingsUi();
+});
+
+el.btnSaveSettings.addEventListener("click", async () => {
+  const model = el.inputModel.value.trim();
+  const savingRevision = settingsRevision;
+  el.btnSaveSettings.disabled = true;
+  try {
+    const res = await mutateSnapshot("app_update_settings", {
+      ...scopeArgs(),
+      model,
+      reasoning_effort: draftSettings.reasoningEffort,
+      permission_mode: draftSettings.permissionMode,
+      permission_ceiling: draftSettings.permissionCeiling,
+      ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
+    }, (result) => {
+      if (!result.isError && settingsRevision === savingRevision) savedRevision = savingRevision;
+    });
+
+    if (!res) return;
+    if (res.isError) {
+      showToast(el.saveToast, "保存失败", true);
+      return;
+    }
+    showToast(el.saveToast, "已保存，下一单生效");
+  } catch (e) {
+    showToast(el.saveToast, `保存失败: ${String(e)}`, true);
+  } finally {
+    el.btnSaveSettings.disabled = false;
+  }
+});
+
+for (const button of markdownButtons) {
+  button.addEventListener("click", async () => {
+    const markdown = button.dataset.markdown === "true";
+    if (markdownMutationInFlight !== null || markdown === confirmedMarkdown) return;
+
+    let error = "";
+    try {
+      markdownMutationInFlight = markdown;
+      showToast(el.markdownStatus, "");
+      refreshMarkdownDisplay();
+      const result = (await app.callServerTool({
+        name: "app_update_settings",
+        arguments: { scope: "session", render_markdown: markdown },
+      })) as SnapshotResult;
+      const settings = result.structuredContent?.settings;
+      if (result.isError || typeof settings?.renderMarkdown !== "boolean") {
+        error = result.content?.[0]?.text || "保存显示方式失败";
+      } else {
+        applyMarkdownSettings(settings);
+      }
+    } catch (reason) {
+      error = String(reason);
+    } finally {
+      markdownMutationInFlight = null;
+      try {
+        refreshMarkdownDisplay();
+      } catch (reason) {
+        error ||= String(reason);
+      }
+      if (error) showToast(el.markdownStatus, error, true);
+    }
+  });
+}
+
+el.btnRefresh.addEventListener("click", () => void fetchSnapshot(false));
+el.btnRefreshDiff.addEventListener("click", () => void fetchSnapshot(true));
+
+el.detailWorkspace.addEventListener("click", async () => {
+  const copyPath = renderedWorkspace?.copyPath;
+  const jobId = renderedJobId;
+  if (!copyPath || !jobId) return;
+  try {
+    await navigator.clipboard.writeText(copyPath);
+    showToast(el.markdownStatus, "已复制工作区路径");
+  } catch {
+    if (renderedJobId !== jobId || renderedWorkspace?.copyPath !== copyPath) return;
+    let copied = false;
+    const ta = document.createElement("textarea");
+    ta.value = copyPath;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    try {
+      ta.focus();
+      ta.select();
+      copied = document.execCommand("copy");
+    } catch {
+      copied = false;
+    } finally {
+      ta.remove();
+    }
+    if (copied) {
+      showToast(el.markdownStatus, "已复制工作区路径");
+    } else {
+      el.workspacePath.textContent = copyPath;
+      const selection = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el.workspacePath);
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      showToast(el.markdownStatus, "请按 Ctrl+C 复制路径");
+    }
+  }
+});
+
+el.scopePills.querySelectorAll<HTMLButtonElement>(".scope-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const next = (btn.dataset.scope as "session" | "all") || "session";
+    if (next !== viewScope) {
+      viewScope = next;
+      resetScopeView();
+      void fetchSnapshot(false);
+    }
+  });
+});
+
+el.btnClearHistory.addEventListener("click", async () => {
+  if (scopePending || clearingHistory) return;
+  clearingHistory = true;
+  updateClearHistoryButton();
+  try {
+    const res = await mutateSnapshot("app_clear_history", scopeArgs(), (result, current) => {
+      if (current && !result.isError) {
+        selectedJobId = null;
+        renderedJobId = null;
+        renderedJobWhipCount = null;
+      }
+    });
+    if (res?.isError) showToast(el.saveToast, res.content?.[0]?.text || "清除历史失败", true);
+  } catch (error) {
+    showToast(el.saveToast, String(error), true);
+  } finally {
+    clearingHistory = false;
+    updateClearHistoryButton();
+  }
+});
+
+document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    activeTab = (btn.dataset.tab as DetailTab) || "events";
+    updateActiveTab();
+    if ((activeTab === "prompts" || activeTab === "response") && initialized && !pendingMutations) {
+      void fetchSnapshot(false);
+    }
+  });
+});
+
+el.btnAbortJob.addEventListener("click", async () => {
+  const targetId = renderedJobId;
+  if (!targetId) return;
+  const showAbortToast = (message: string, isError: boolean) => {
+    const whipToastVisible = renderedJobId === targetId && !el.jobsView.hidden &&
+      el.detailCard.style.display !== "none" && el.whipBox.style.display !== "none";
+    showToast(whipToastVisible ? el.whipToast : el.markdownStatus, message, isError);
+  };
+  el.btnAbortJob.disabled = true;
+  try {
+    const res = await mutateSnapshot("app_abort_job", {
+      ...jobActionArgs(targetId),
+      ...(renderedJobWhipCount !== null ? { whip_count: renderedJobWhipCount } : {}),
+    });
+    if (!res) return;
+    const isError = Boolean(res.isError);
+    showAbortToast(res.content?.[0]?.text || (isError ? "急停失败" : "已发送急停请求"), isError);
+  } catch (error) {
+    showAbortToast(String(error), true);
+  } finally {
+    if (renderedJobId === targetId) el.btnAbortJob.disabled = false;
+  }
+});
+
+el.btnDeleteJob.addEventListener("click", async () => {
+  const targetId = renderedJobId;
+  if (!targetId) return;
+  el.btnDeleteJob.disabled = true;
+  try {
+    const res = await mutateSnapshot("app_delete_job", jobActionArgs(targetId), (result, current) => {
+      if (result.isError) return;
+      whipDraftByJob.delete(targetId);
+      if (current && selectedJobId === targetId) selectedJobId = null;
+    });
+    if (res?.isError) {
+      showToast(el.whipToast, res.content?.[0]?.text || "无法删除", true);
+      return;
+    }
+  } catch (error) {
+    showToast(el.whipToast, String(error), true);
+  } finally {
+    if (renderedJobId === targetId) el.btnDeleteJob.disabled = false;
+  }
+});
+
+el.whipNote.addEventListener("input", () => {
+  if (renderedJobId) whipDraftByJob.set(renderedJobId, el.whipNote.value);
+});
+
+el.btnSendWhip.addEventListener("click", async () => {
+  const note = el.whipNote.value.trim();
+  const targetId = renderedJobId;
+  if (!note || !targetId) {
+    showToast(el.whipToast, "请先输入整改意见", true);
+    return;
+  }
+  el.btnSendWhip.disabled = true;
+  try {
+    const res = (await app.sendMessage({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: `请调用 CodeBuddy 监工的 codebuddy_whip 工具对任务 ${targetId} 抽鞭子返工，具体要求：${note}`,
+        },
+      ],
+    })) as { isError?: boolean } | undefined;
+    if (renderedJobId !== targetId) return;
+    if (res?.isError) {
+      showToast(el.whipToast, "发送被宿主拒绝，内容已保留", true);
+      return;
+    }
+    el.whipNote.value = "";
+    whipDraftByJob.delete(targetId);
+    showToast(el.whipToast, "已发回对话");
+  } catch (e) {
+    if (renderedJobId === targetId) showToast(el.whipToast, `发送失败: ${String(e)}`, true);
+  } finally {
+    if (renderedJobId === targetId) el.btnSendWhip.disabled = false;
+  }
+});
+
+app.ontoolinput = ({ arguments: args }) => {
+  const sid = typeof args?.session_id === "string" && args.session_id.trim() ? args.session_id : null;
+  requestedSessionId = sid;
+  if (sid) setHostSessionId(sid);
+  if (sid && sid !== boundSessionId) {
+    resetSessionBinding(null);
+  }
+  if (sid && sid === boundSessionId && typeof args?.job_id === "string") {
+    selectJob(args.job_id);
+  }
+};
+
+app.ontoolresult = (result) => {
+  const sc = result.structuredContent as Pick<Snapshot, "engine" | "settings" | "activeSessionId" | "selectedJob"> | undefined;
+  if (result.isError || !sc?.engine || !sc.settings) return;
+
+  const sid = sc.activeSessionId;
+  if (requestedSessionId && sid !== requestedSessionId) return;
+  if (sid) setHostSessionId(sid);
+  const bindsSession = sid && sid !== boundSessionId;
+  if (bindsSession) {
+    resetSessionBinding(sid, sc.selectedJob?.jobId);
+  }
+  applyMarkdownSettings(sc.settings);
+  refreshMarkdownDisplay();
+  // Fetch job and board details for the current view.
+  if (initialized && (!pendingMutations || bindsSession)) void fetchSnapshot(false);
+};
+
+app.onhostcontextchanged = (ctx) => {
+  applyHostTheme(ctx);
+};
+
+async function init() {
+  renderVersion(null);
+  await app.connect();
+  applyHostTheme(app.getHostContext());
+  const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
+  canSendMessage = Boolean(caps && (caps.message || caps.sendMessage));
+  updateActiveTab();
+  renderSessionPicker();
+  renderBoard(currentSnapshot);
+  updateScopeUi();
+  syncSettingsUi();
+  syncMarkdownUi();
+  updateClearHistoryButton();
+  initialized = true;
+  await fetchSnapshot(false);
+}
+
+void init();

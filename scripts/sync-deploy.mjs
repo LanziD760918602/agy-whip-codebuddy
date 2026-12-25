@@ -1,0 +1,47 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const TARGET = path.join(os.homedir(), ".gemini", "config", "plugins", "agy-whip-codebuddy");
+
+if (path.basename(TARGET) !== "agy-whip-codebuddy" || path.resolve(TARGET) === ROOT) {
+  throw new Error(`Unsafe deploy target: ${TARGET}`);
+}
+
+console.log("1/4 Building sidebar UI...");
+execFileSync(process.execPath, [path.join(ROOT, "scripts", "build-ui.mjs")], { cwd: ROOT, stdio: "inherit" });
+
+console.log("2/4 Syncing plugin files to", TARGET);
+fs.mkdirSync(TARGET, { recursive: true });
+for (const dir of ["src", "scripts", "skills", "dist"]) {
+  const sub = path.join(TARGET, dir);
+  if (path.dirname(sub) !== TARGET) throw new Error("Unsafe subdirectory");
+  fs.rmSync(sub, { recursive: true, force: true });
+  fs.cpSync(path.join(ROOT, dir), sub, { recursive: true });
+}
+fs.mkdirSync(path.join(TARGET, "assets"), { recursive: true });
+for (const rel of [
+  "assets/logo.svg", "plugin.json", "mcp_config.json", "package.json", "package-lock.json",
+  "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md",
+]) {
+  fs.copyFileSync(path.join(ROOT, rel), path.join(TARGET, rel));
+}
+
+console.log("3/4 Installing production dependencies...");
+const npmCli = process.env.npm_execpath && process.env.npm_execpath.endsWith(".js") && fs.existsSync(process.env.npm_execpath)
+  ? process.env.npm_execpath
+  : path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+execFileSync(process.execPath, [npmCli, "install", "--omit=dev", "--no-audit", "--no-fund"], {
+  cwd: TARGET,
+  stdio: "inherit",
+});
+
+const sdkPkg = path.join(TARGET, "node_modules", "@modelcontextprotocol", "sdk", "package.json");
+if (!fs.existsSync(sdkPkg)) {
+  throw new Error(`Production dependency missing after install: ${sdkPkg}`);
+}
+console.log("4/4 Deployed:", TARGET);
+console.log("请在 Antigravity 的 Customizations（自定义/插件）中启用 agy-whip-codebuddy，然后点右侧栏 + → CodeBuddy 监工。");

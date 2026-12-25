@@ -182,7 +182,7 @@ function validTimestamp(value) {
 }
 
 function defaultAgentName(jobId) {
-  return `codex-${jobId.slice(-4)}`;
+  return `cb-${jobId.slice(-4)}`;
 }
 
 function sanitizeJob(raw) {
@@ -945,11 +945,11 @@ function createJobStore({ dataDir, instanceId }) {
           }
           // Another detached runner may still claim this nonce until its deadline.
           const detail = readLaunchError(job.jobId, job.whipCount);
-          error = detail ? "后台 Codex Runner 启动失败: " + detail : "后台 Codex Runner 未能在期限内启动";
+          error = detail ? "后台 CodeBuddy Runner 启动失败: " + detail : "后台 CodeBuddy Runner 未能在期限内启动";
         } else if (!isJobOwnerAlive(job, now)) {
           error = isRunnerHeartbeatStale(job, now)
-            ? "后台 Codex Runner 心跳超时，运行中的任务已标记为中断"
-            : "后台 Codex Runner 进程已退出，运行中的任务已标记为中断";
+            ? "后台 CodeBuddy Runner 心跳超时，运行中的任务已标记为中断"
+            : "后台 CodeBuddy Runner 进程已退出，运行中的任务已标记为中断";
         } else {
           continue;
         }
@@ -994,7 +994,6 @@ function findDirectWriteConflict(jobs, { cwd, permissionMode, worktree, excludeJ
     j &&
     j.jobId !== excludeJobId &&
     j.status === "running" &&
-    !(j.worktreeRequested || j.worktreePath) &&
     j.permissionMode !== "read-only" &&
     normalizeCwdKey(j.cwd) === key
   ) || null;

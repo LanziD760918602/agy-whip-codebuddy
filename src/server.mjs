@@ -20,6 +20,7 @@ import {
 import { collectGitInfo, worktreeGit } from "./git-workspace.mjs";
 import { loadCodebuddyModelCatalog, getCachedModelCatalog } from "./codebuddy-models.mjs";
 import { getCachedCredits, isCreditsStale, loadCodebuddyCredits } from "./codebuddy-credits.mjs";
+import { createUpdateChecker, parseGithubRepoSlug } from "./update-check.mjs";
 import { formatJobWorkspace } from "./workspace.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -44,6 +45,12 @@ const { DATA_DIR, WORKTREES_DIR } = store;
 const APP_URI = "ui://codebuddy-overseer/monitor.html";
 const PKG_MANIFEST = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8"));
 const VERSION = PKG_MANIFEST.version;
+const updateChecker = createUpdateChecker({
+  dataDir: DATA_DIR,
+  instanceId: INSTANCE_ID,
+  currentVersion: VERSION,
+  repoSlug: parseGithubRepoSlug(PKG_MANIFEST.repository),
+});
 const RECONCILE_INTERVAL_MS = 4_000;
 
 let nextReconcileAt = 0;
@@ -322,6 +329,7 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
     boardAgentNames: [...new Set(sessionJobs.map((j) => j.agentName))],
     modelCatalog: currentModelCatalog(),
     credits: currentCredits(),
+    update: updateChecker.getUpdateView({ dismissedVersion: settings.dismissedUpdateVersion }),
   };
 }
 
@@ -1007,6 +1015,7 @@ server.registerTool(
       sid,
       { allJobs, includePrompts: args.include_prompts, includeResponses: args.include_responses }
     );
+    updateChecker.maybeScheduleCheck();
     return { content: [{ type: "text", text: "ok" }], structuredContent: snap };
   }
 );
@@ -1040,6 +1049,32 @@ server.registerTool(
     await loadCodebuddyCredits({ dataDir: DATA_DIR, force: true });
     const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
     return { content: [{ type: "text", text: "credits refreshed" }], structuredContent: snap };
+  }
+);
+
+server.registerTool(
+  "app_dismiss_update",
+  {
+    title: "App Dismiss Update",
+    description: "Dismiss the indicated release if it is still available.",
+    inputSchema: { version: z.string().min(1), ...APP_SNAPSHOT_SELECTION },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const sid = appSessionId(args, extra);
+    const matchesAvailableUpdate = ({ dismissedUpdateVersion }) =>
+      updateChecker.getUpdateView({ dismissedVersion: dismissedUpdateVersion }).availableUpdate?.version === args.version;
+    if (matchesAvailableUpdate(store.refreshSettings())) {
+      try {
+        store.updateSettingsLocked((next) => {
+          if (matchesAvailableUpdate(next)) next.dismissedUpdateVersion = args.version;
+        });
+      } catch (error) {
+        return textResult(`保存更新设置失败: ${error.message}`, true);
+      }
+    }
+    const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
+    return { ...textResult("ok"), structuredContent: snap };
   }
 );
 
@@ -1183,6 +1218,7 @@ try {
 }
 void loadCodebuddyModelCatalog().catch(() => {});
 void loadCodebuddyCredits({ dataDir: DATA_DIR }).catch(() => {});
+updateChecker.maybeScheduleCheck();
 
 setInterval(() => {
   if (Date.now() < nextReconcileAt) return;

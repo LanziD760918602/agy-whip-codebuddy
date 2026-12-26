@@ -43,6 +43,7 @@
 - **官方模型下拉菜单**：自动解析本机 `codebuddy --help` 的实时模型列表，并白名单读取官方目录展示名、积分倍率与 `~/.codebuddy/models.json` 自定义模型元数据（绝不读取任何 API Key / Token），支持搜索过滤、右侧独立 **「最近使用」浮栏**（最多 4 个，不改变官方列表顺序）、一键刷新与自定义模型 ID 兜底。
 - **横向分段点选 + 即选即存**：思考强度、默认权限与最高权限上限全部采用横向点选按钮，点击立即自动保存（无需额外点保存按钮）；超出权限上限的默认权限档位自动灰显锁定，调低上限时自动钳位默认权限。
 - **本地积分消耗统计**：顶部状态栏直接展示本机 CodeBuddy CLI 账本（`~/.codebuddy/projects/*/*.jsonl`）按官方去重口径统计的 **今日 / 7日积分消耗**（10 分钟增量缓存自动刷新 + 点击立即刷新），并在任务卡片与详情头部展示单任务积分消耗与 Token 缓存命中率。
+- **自动检查更新**：每 6 小时在后台静默检查 GitHub Releases 新版本（支持点击跳转发布页或一键忽略当前版本，可通过环境变量 `CODEBUDDY_OVERSEER_DISABLE_UPDATE_CHECK=1` 关闭）。
 - **4 档权限 + 权限上限锁**：侧边栏提供默认权限与最高权限上限两级控制，同时内置同目录写互斥与非 Git 回退写冲突拦截。
 - **长流程稳健运行**：双 fork 脱离宿主进程树（重开侧边栏不中断施工）、事件驱动唤醒（`wait-job.mjs` 监听信号文件，无空轮询）、多轮思考事件与实时用量可观测。
 - **严格按需触发**：仅在你明确提到使用 **CodeBuddy / WorkBuddy Code CLI / `cbc`** 时才激活，日常对话完全隐身不污染上下文。
@@ -118,8 +119,8 @@ npm run deploy
 | 界面档位 | 底层 CLI 参数 | 适用场景 |
 | --- | --- | --- |
 | `read-only`（只读） | `--permission-mode dontAsk --tools Read,Grep,Glob[,ToolSearch,DeferExecuteTool] --strict-mcp-config` | 并行 Code Review、只读排查与平级讨论；开启黑板时可正常读写黑板双向沟通，同时隔绝本机其他外部 MCP |
-| `acceptEdits`（编辑放行） | `--permission-mode acceptEdits` | 仅自动放行文件编辑；无头 Shell 命令仍受限 |
-| `auto`（自动施工，默认） | `--permission-mode auto` | 写代码与跑测试；由 CodeBuddy 内置 AI reviewer 自动审批常规操作，保留本机原有 MCP |
+| `acceptEdits`（常规编辑） | `--permission-mode acceptEdits` | 常规文件编辑自动放行；无头 Shell 命令仍受限 |
+| `auto`（自动审批，默认） | `--permission-mode auto` | 写代码与跑测试；由 CodeBuddy 内置 AI reviewer 自动审批常规操作，保留本机原有 MCP |
 | `bypassPermissions`（完全权限） | `--permission-mode bypassPermissions` | 跳过所有常规工具/命令审批弹窗（保留 CLI 内置 HIGH/CRITICAL 极高危防护）；需在侧边栏将「最高权限上限」调至 `bypassPermissions` 后生效 |
 
 - **权限上限锁（`permissionCeiling`）**：侧边栏设定的上限会在派单与后台 Runner 两端强制生效，超出上限的请求会被自动降级；调低上限时前端自动钳位默认权限。

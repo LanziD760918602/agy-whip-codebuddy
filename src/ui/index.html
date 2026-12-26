@@ -1037,10 +1037,40 @@
     }
     .credits-strip.busy .refresh-glyph { animation: spin 0.8s linear infinite; }
     .credits-strip .refresh-glyph { margin-right: 0; font-size: 11.5px; opacity: 0.78; }
-    #version-text {
+    #update-slot {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
       margin-inline-start: auto;
+      justify-content: flex-end;
+      min-width: 0;
+    }
+    #version-text {
       font: 10.5px var(--mono);
       opacity: 0.72;
+    }
+    #btn-update-open, #btn-update-dismiss { font-size: inherit; }
+    #btn-update-open {
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    #btn-update-open:hover:not(:disabled) {
+      background: var(--accent-hover);
+      color: var(--accent);
+    }
+    #btn-update-dismiss { color: inherit; padding: 2px 4px; }
+    #update-link {
+      width: 100%;
+      padding: 2px 4px;
+      color: inherit;
+      background: var(--surface);
+      border: 1px solid var(--surface-subtle);
+      border-radius: var(--radius-sm);
+      font: 11px var(--mono);
     }
 
     #effort-seg {
@@ -1115,7 +1145,12 @@
         <span id="credits-text">积分统计中…</span>
         <span class="refresh-glyph" aria-hidden="true">↻</span>
       </button>
-      <span id="version-text"></span>
+      <div id="update-slot">
+        <span id="version-text"></span>
+        <button type="button" id="btn-update-open" hidden></button>
+        <button type="button" id="btn-update-dismiss" title="忽略此版本" aria-label="忽略此版本" hidden>×</button>
+        <input id="update-link" type="text" readonly aria-label="新版发布链接" hidden />
+      </div>
     </div>
 
     <nav class="seg view-switcher" aria-label="监工视图">
@@ -1138,7 +1173,7 @@
           </svg>
           模型与权限默认配置
         </span>
-        <span class="section-meta" id="settings-summary">默认模型 · 默认强度 · 自动施工</span>
+        <span class="section-meta" id="settings-summary">默认模型 · 默认强度 · 自动审批</span>
       </button>
       <div class="settings-body" id="settings-body">
         <div class="field">
@@ -1191,8 +1226,8 @@
           </div>
           <div class="seg" id="permission-mode-seg" role="group" aria-label="默认权限档位">
             <button type="button" data-permission-mode="read-only" aria-pressed="false" title="只读审查/讨论（read-only：dontAsk + 隔离黑板）">只读</button>
-            <button type="button" data-permission-mode="acceptEdits" aria-pressed="false" title="仅自动放行文件编辑（acceptEdits）">编辑放行</button>
-            <button type="button" data-permission-mode="auto" aria-pressed="true" title="默认施工档，AI 自动审批常规操作（auto）">自动施工</button>
+            <button type="button" data-permission-mode="acceptEdits" aria-pressed="false" title="常规文件编辑自动放行（acceptEdits）">常规编辑</button>
+            <button type="button" data-permission-mode="auto" aria-pressed="true" title="默认档位，AI 自动审批常规操作（auto）">自动审批</button>
             <button type="button" data-permission-mode="bypassPermissions" aria-pressed="false" title="跳过常规权限弹窗，保留 CLI HIGH/CRITICAL 防护（bypassPermissions）">完全权限</button>
           </div>
         </div>
@@ -1204,8 +1239,8 @@
           </div>
           <div class="seg" id="permission-ceiling-seg" role="group" aria-label="最高权限上限">
             <button type="button" data-permission-ceiling="read-only" aria-pressed="false" title="上限：仅允许只读（read-only）">只读</button>
-            <button type="button" data-permission-ceiling="acceptEdits" aria-pressed="false" title="上限：最多允许编辑放行（acceptEdits）">编辑放行</button>
-            <button type="button" data-permission-ceiling="auto" aria-pressed="true" title="上限：最多允许自动施工（auto）">自动施工</button>
+            <button type="button" data-permission-ceiling="acceptEdits" aria-pressed="false" title="上限：最多允许常规编辑（acceptEdits）">常规编辑</button>
+            <button type="button" data-permission-ceiling="auto" aria-pressed="true" title="上限：最多允许自动审批（auto）">自动审批</button>
             <button type="button" data-permission-ceiling="bypassPermissions" aria-pressed="false" title="上限：解锁完全权限（bypassPermissions）">完全权限</button>
           </div>
         </div>

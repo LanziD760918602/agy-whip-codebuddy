@@ -25,6 +25,7 @@ const DEFAULT_SETTINGS = {
   permissionCeiling: "auto",
   maxWaitSeconds: 25,
   renderMarkdown: true,
+  dismissedUpdateVersion: "",
   revision: 0,
 };
 
@@ -39,8 +40,8 @@ const PERMISSION_MODE_ENUM = z.enum(["read-only", "acceptEdits", "auto", "bypass
 const VALID_STATUSES = new Set(["running", "completed", "failed", "aborted"]);
 const PERMISSION_MODE_LABELS = {
   "read-only": "只读",
-  acceptEdits: "编辑放行 acceptEdits",
-  auto: "自动施工 auto",
+  acceptEdits: "常规编辑 acceptEdits",
+  auto: "自动审批 auto",
   bypassPermissions: "完全权限 bypassPermissions",
 };
 const PERMISSION_MODE_RANK = {
@@ -131,6 +132,9 @@ function sanitizeSettings(raw) {
     typeof obj.maxWaitSeconds === "number" && obj.maxWaitSeconds >= 5 && obj.maxWaitSeconds <= 50
       ? obj.maxWaitSeconds
       : DEFAULT_SETTINGS.maxWaitSeconds;
+  const dismissedUpdateVersion = typeof obj.dismissedUpdateVersion === "string"
+    ? obj.dismissedUpdateVersion.trim().slice(0, 64)
+    : DEFAULT_SETTINGS.dismissedUpdateVersion;
   return {
     model,
     reasoningEffort: effortRes.success ? effortRes.data : DEFAULT_SETTINGS.reasoningEffort,
@@ -138,6 +142,7 @@ function sanitizeSettings(raw) {
     permissionCeiling: ceilingRes.success ? ceilingRes.data : DEFAULT_SETTINGS.permissionCeiling,
     maxWaitSeconds: maxWait,
     renderMarkdown: typeof obj.renderMarkdown === "boolean" ? obj.renderMarkdown : DEFAULT_SETTINGS.renderMarkdown,
+    dismissedUpdateVersion,
     revision: Number.isSafeInteger(obj.revision) && obj.revision >= 0 ? obj.revision : 0,
   };
 }

@@ -63,7 +63,12 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(ROOT, "src", "server.mjs"), "--data-dir", dataDir],
-    env: { ...process.env, CODEBUDDY_BINARY_PATH: FAKE_CLI, CODEBUDDY_CONFIG_DIR: cbConfigDir },
+    env: {
+      ...process.env,
+      CODEBUDDY_BINARY_PATH: FAKE_CLI,
+      CODEBUDDY_CONFIG_DIR: cbConfigDir,
+      CODEBUDDY_OVERSEER_DISABLE_UPDATE_CHECK: "1",
+    },
     stderr: "pipe",
   });
   client = new Client({ name: "codebuddy-overseer-test", version: "1.0.0" });
@@ -76,12 +81,12 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
     "open_codebuddy_monitor", "codebuddy_dispatch", "codebuddy_whip", "codebuddy_status",
     "codebuddy_trace", "codebuddy_abort", "codebuddy_worktree_cleanup",
     "board_read", "board_post", "board_pin", "board_clear",
-    "app_get_snapshot", "app_update_settings", "app_refresh_models", "app_refresh_credits", "app_abort_job", "app_delete_job", "app_clear_history",
+    "app_get_snapshot", "app_update_settings", "app_refresh_models", "app_refresh_credits", "app_dismiss_update", "app_abort_job", "app_delete_job", "app_clear_history",
   ]) {
     assert.ok(names.has(expected), `missing tool ${expected}`);
   }
   for (const banned of [
-    "app_refresh_quota", "app_dismiss_update", "app_ack_dragon_context", "app_control_engine",
+    "app_refresh_quota", "app_ack_dragon_context", "app_control_engine",
     "codex_dispatch", "codex_whip", "open_codex_monitor",
   ]) {
     assert.equal(names.has(banned), false, `unexpected tool ${banned}`);
@@ -96,6 +101,8 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   assert.deepEqual(refreshModelsTool._meta?.ui?.visibility, ["app"]);
   const refreshCreditsTool = tools.find((tool) => tool.name === "app_refresh_credits");
   assert.deepEqual(refreshCreditsTool._meta?.ui?.visibility, ["app"]);
+  const dismissUpdateTool = tools.find((tool) => tool.name === "app_dismiss_update");
+  assert.deepEqual(dismissUpdateTool._meta?.ui?.visibility, ["app"]);
   assert.ok(dispatchTool.inputSchema.properties.max_turns && dispatchTool.inputSchema.properties.autocompact);
   const permEnum = dispatchTool.inputSchema.properties.permission_mode.enum || dispatchTool.inputSchema.properties.permission_mode.anyOf;
   assert.ok(JSON.stringify(permEnum).includes("bypassPermissions"));
@@ -225,7 +232,8 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   assert.equal(snap.structuredContent.scope, "session");
   assert.ok(snap.structuredContent.jobs.length >= 4);
   assert.equal("quota" in snap.structuredContent, false);
-  assert.equal("update" in snap.structuredContent, false);
+  assert.equal(snap.structuredContent.update?.status, "disabled");
+  assert.equal(snap.structuredContent.update?.availableUpdate, null);
   assert.equal("models" in snap.structuredContent, false);
   assert.ok(snap.structuredContent.modelCatalog && Array.isArray(snap.structuredContent.modelCatalog.models));
   assert.ok(snap.structuredContent.credits && typeof snap.structuredContent.credits.autoRefreshMs === "number");

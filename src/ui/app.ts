@@ -22,14 +22,14 @@ const PERMISSION_MODES: PermissionMode[] = ["read-only", "acceptEdits", "auto", 
 const PERMISSION_RANK: Record<PermissionMode, number> = { "read-only": 0, acceptEdits: 1, auto: 2, bypassPermissions: 3 };
 const PERMISSION_MODE_LABELS: Record<PermissionMode, string> = {
   "read-only": "只读",
-  acceptEdits: "编辑放行",
-  auto: "自动施工",
+  acceptEdits: "常规编辑",
+  auto: "自动审批",
   bypassPermissions: "完全权限",
 };
 const PERMISSION_MODE_TIPS: Record<PermissionMode, string> = {
   "read-only": "只读审查/讨论（read-only：dontAsk + 隔离黑板）",
-  acceptEdits: "仅自动放行文件编辑（acceptEdits）",
-  auto: "默认施工档，AI 自动审批常规操作（auto）",
+  acceptEdits: "常规文件编辑自动放行（acceptEdits）",
+  auto: "默认档位，AI 自动审批常规操作（auto）",
   bypassPermissions: "跳过常规权限弹窗，保留 CLI HIGH/CRITICAL 防护（bypassPermissions）",
 };
 const RECENT_MODELS_KEY = "cb-overseer:recent-models";
@@ -168,6 +168,14 @@ interface SessionSummary {
   messageCount: number;
 }
 
+interface UpdateView {
+  currentVersion: string;
+  latestVersion: string | null;
+  status: "unknown" | "up_to_date" | "ahead" | "update_available" | "disabled";
+  checkedAtMs: number | null;
+  availableUpdate: { version: string; releaseUrl: string } | null;
+}
+
 interface Snapshot {
   version?: string;
   engine: { state: string; runningJobs: number; lastError?: string };
@@ -182,6 +190,7 @@ interface Snapshot {
   boardAgentNames: string[];
   modelCatalog?: ModelCatalog;
   credits?: CreditsSummary;
+  update?: UpdateView;
 }
 
 const ALLOWED_STATUS_CLASS = new Set<JobStatus>(["running", "completed", "failed", "aborted"]);
@@ -271,6 +280,9 @@ const el = {
   creditsStrip: document.getElementById("credits-strip") as HTMLButtonElement,
   creditsText: document.getElementById("credits-text")!,
   versionText: document.getElementById("version-text")!,
+  btnUpdateOpen: document.getElementById("btn-update-open") as HTMLButtonElement,
+  btnUpdateDismiss: document.getElementById("btn-update-dismiss") as HTMLButtonElement,
+  updateLink: document.getElementById("update-link") as HTMLInputElement,
   viewJobs: document.getElementById("view-jobs") as HTMLButtonElement,
   viewBoard: document.getElementById("view-board") as HTMLButtonElement,
   sessionSelect: document.getElementById("session-select") as HTMLSelectElement,
@@ -851,9 +863,34 @@ function renderBoard(snap: Snapshot | null) {
   });
 }
 
-function renderVersion(snap: Snapshot | null) {
-  const v = snap?.version || APP_VERSION;
-  el.versionText.textContent = "v" + v.replace(/^v/, "");
+function versionLabel(version: string) {
+  return version.startsWith("v") ? version : `v${version}`;
+}
+
+function renderUpdate(snap: Snapshot | null) {
+  const current = versionLabel(snap?.version || APP_VERSION);
+  const update = snap?.update;
+  const available = update?.availableUpdate;
+  const latest = update?.latestVersion ? versionLabel(update.latestVersion) : null;
+  let title = `当前 ${current}`;
+  if (update?.status === "ahead" && latest) title += ` · 领先公开版 ${latest}`;
+  if (update?.status === "up_to_date") title += " · 已是最新";
+  if (update?.status === "update_available" && !available && latest) title += ` · 已忽略 ${latest}`;
+  if (update?.status === "disabled") title += " · 更新检查已关闭";
+  if (update?.status === "unknown") title += " · 暂无更新信息";
+
+  el.versionText.textContent = current;
+  el.versionText.title = title;
+  el.versionText.hidden = Boolean(available);
+  el.btnUpdateOpen.hidden = el.btnUpdateDismiss.hidden = !available;
+  if (available) {
+    el.btnUpdateOpen.textContent = `↑ 新版 ${versionLabel(available.version)} ↗`;
+    el.btnUpdateOpen.title = `${title} · 打开发布页面`;
+  }
+  if (el.updateLink.value !== available?.releaseUrl) {
+    el.updateLink.hidden = true;
+    el.updateLink.value = "";
+  }
 }
 
 function renderCredits(snap: Snapshot | null) {
@@ -923,7 +960,7 @@ function renderSnapshot(snap: Snapshot) {
     };
   }
   currentSnapshot = snap;
-  renderVersion(snap);
+  renderUpdate(snap);
   renderCredits(snap);
   applyMarkdownSettings(snap.settings);
   syncMarkdownUi();
@@ -1664,6 +1701,53 @@ for (const button of markdownButtons) {
   });
 }
 
+el.btnUpdateOpen.addEventListener("click", async () => {
+  const url = currentSnapshot?.update?.availableUpdate?.releaseUrl;
+  if (!url) return;
+  try {
+    if (typeof app.openLink === "function" && app.getHostCapabilities()?.openLinks) {
+      const res = await app.openLink({ url });
+      if (!res?.isError) {
+        el.updateLink.hidden = true;
+        return;
+      }
+    }
+  } catch {
+    // Hosts may reject external links from the sidebar.
+  }
+  try {
+    await navigator.clipboard.writeText(url);
+    showToast(el.markdownStatus, "已复制新版链接");
+  } catch {
+    if (currentSnapshot?.update?.availableUpdate?.releaseUrl !== url) return;
+    el.updateLink.value = url;
+    el.updateLink.hidden = false;
+    el.updateLink.focus();
+    el.updateLink.select();
+    showToast(el.markdownStatus, "请按 Ctrl+C 复制新版链接");
+  }
+});
+
+el.btnUpdateDismiss.addEventListener("click", async () => {
+  const version = currentSnapshot?.update?.availableUpdate?.version;
+  if (!version) return;
+  el.btnUpdateDismiss.disabled = true;
+  try {
+    const res = await mutateSnapshot("app_dismiss_update", {
+      ...scopeArgs(),
+      selected_job_id: selectedJobId ?? undefined,
+      version,
+    });
+    if (res?.isError) {
+      showToast(el.markdownStatus, res.content?.[0]?.text || "忽略新版失败", true);
+    }
+  } catch {
+    showToast(el.markdownStatus, "忽略新版失败", true);
+  } finally {
+    el.btnUpdateDismiss.disabled = false;
+  }
+});
+
 el.btnRefresh.addEventListener("click", () => void fetchSnapshot(false));
 el.btnRefreshDiff.addEventListener("click", () => void fetchSnapshot(true));
 
@@ -1863,7 +1947,7 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function init() {
-  renderVersion(null);
+  renderUpdate(null);
   renderCredits(null);
   await app.connect();
   applyHostTheme(app.getHostContext());

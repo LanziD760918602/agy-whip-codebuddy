@@ -30,7 +30,8 @@ test("DEFAULT_SETTINGS only has CodeBuddy permission/model fields and safe auto 
   assert.equal(DEFAULT_SETTINGS.permissionMode, "auto");
   assert.equal(DEFAULT_SETTINGS.permissionCeiling, "auto");
   assert.equal(DEFAULT_SETTINGS.renderMarkdown, true);
-  for (const bad of ["serviceTier", "dragonSpeakLevel", "sandbox", "cacheKeepAlive", "dismissedUpdateVersion"]) {
+  assert.equal(DEFAULT_SETTINGS.dismissedUpdateVersion, "");
+  for (const bad of ["serviceTier", "dragonSpeakLevel", "sandbox", "cacheKeepAlive"]) {
     assert.equal(bad in DEFAULT_SETTINGS, false, `${bad} must be removed`);
   }
 });

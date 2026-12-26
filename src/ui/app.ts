@@ -10,6 +10,7 @@ type PermissionMode = "read-only" | "acceptEdits" | "auto" | "bypassPermissions"
 interface Settings {
   model: string;
   reasoningEffort: string;
+  contextWindow?: string;
   permissionMode: PermissionMode;
   permissionCeiling: PermissionMode;
   maxWaitSeconds: number;
@@ -91,6 +92,7 @@ interface JobSummary {
   whipCount: number;
   model: string;
   reasoningEffort: string;
+  contextWindow?: string;
   permissionMode: string;
   modelUsed?: string;
   creditsUsed?: number;
@@ -139,7 +141,10 @@ interface ModelCatalogItem {
   custom: boolean;
   credits?: string;
   contextWindow?: number;
+  defaultContextLength?: number;
+  supportedContextLengths?: number[];
   defaultEffort?: string;
+  supportedEfforts?: string[];
   descriptionZh?: string;
 }
 
@@ -338,6 +343,7 @@ const el = {
   modelRecentPane: document.getElementById("model-recent-pane")!,
   modelRecentList: document.getElementById("model-recent-list")!,
   effortSeg: document.getElementById("effort-seg")!,
+  contextWindowSeg: document.getElementById("context-window-seg")!,
   permissionModeSeg: document.getElementById("permission-mode-seg")!,
   permissionCeilingSeg: document.getElementById("permission-ceiling-seg")!,
   saveToast: document.getElementById("save-toast")!,
@@ -376,6 +382,7 @@ const el = {
 let draftSettings: Settings = {
   model: "",
   reasoningEffort: "",
+  contextWindow: "",
   permissionMode: "auto",
   permissionCeiling: "auto",
   maxWaitSeconds: 25,
@@ -519,6 +526,95 @@ function modelOptionTitle(m: ModelCatalogItem): string {
   return m.descriptionZh ? `${head}\n${m.descriptionZh}` : head;
 }
 
+const GENERIC_CONTEXT_PRESETS: Array<{ label: string; value: string; tokens: number | null }> = [
+  { label: "200k", value: "200k", tokens: 200_000 },
+  { label: "400k", value: "400k", tokens: 400_000 },
+  { label: "600k", value: "600k", tokens: 600_000 },
+  { label: "1M", value: "1m", tokens: 1_000_000 },
+  { label: "最大", value: "max", tokens: null },
+];
+
+function parseContextTokens(value: string): number | null {
+  const m = /^(\d+(?:\.\d+)?)([km])?$/i.exec(value.trim());
+  if (!m) return null;
+  const unit = m[2]?.toLowerCase();
+  const mult = unit === "m" ? 1_000_000 : unit === "k" ? 1_000 : 1;
+  const tokens = Math.round(Number(m[1]) * mult);
+  return tokens > 0 ? tokens : null;
+}
+
+function contextLengthValue(tokens: number): string {
+  if (tokens % 1_000_000 === 0) return `${tokens / 1_000_000}m`;
+  if (tokens % 1_000 === 0) return `${tokens / 1_000}k`;
+  return String(tokens);
+}
+
+function contextLengthLabel(tokens: number): string {
+  if (tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`;
+  if (tokens % 1_000 === 0) return `${tokens / 1_000}k`;
+  return contextLengthValue(tokens);
+}
+
+function officialContextLengths(model?: ModelCatalogItem): number[] {
+  if (!Array.isArray(model?.supportedContextLengths)) return [];
+  return model.supportedContextLengths.filter((n) => Number.isFinite(n) && n > 0);
+}
+
+function isContextWindowSupported(model: ModelCatalogItem | undefined, value: string): boolean {
+  const v = (value || "").trim();
+  if (!v || !model) return true;
+  const official = officialContextLengths(model);
+  if (official.length >= 2) {
+    const tokens = parseContextTokens(v);
+    return tokens !== null && official.includes(tokens);
+  }
+  if (v.toLowerCase() === "max") return true;
+  const tokens = parseContextTokens(v);
+  return !(tokens !== null && typeof model.contextWindow === "number" && model.contextWindow > 0 && tokens > model.contextWindow);
+}
+
+function contextWindowDisplay(value: string): string {
+  const v = value.trim();
+  return v.toLowerCase() === "max" ? "最大上下文" : v;
+}
+
+function renderContextWindowSeg(model?: ModelCatalogItem) {
+  const current = (draftSettings.contextWindow || "").trim();
+  const currentLower = current.toLowerCase();
+  const maxTokens = typeof model?.contextWindow === "number" && model.contextWindow > 0 ? model.contextWindow : 0;
+  const defaultTitle = `跟随 CodeBuddy CLI 默认上下文长度${model?.defaultContextLength ? `（当前模型默认：${contextLengthLabel(model.defaultContextLength)}）` : ""}`;
+  type Item = { label: string; value: string; disabled: boolean; title: string };
+  const items: Item[] = [{ label: "默认", value: "", disabled: false, title: defaultTitle }];
+
+  const official = officialContextLengths(model);
+  if (official.length >= 2) {
+    for (const n of official) {
+      const label = contextLengthLabel(n);
+      items.push({ label, value: contextLengthValue(n), disabled: false, title: `上下文长度：${label}` });
+    }
+  } else {
+    for (const preset of GENERIC_CONTEXT_PRESETS) {
+      const overLimit = preset.tokens !== null && maxTokens > 0 && preset.tokens > maxTokens;
+      items.push({
+        label: preset.label,
+        value: preset.value,
+        disabled: overLimit,
+        title: overLimit ? `超出当前模型上下文上限（${contextLengthLabel(maxTokens)}）` : `${preset.label} 上下文长度`,
+      });
+    }
+  }
+
+  if (current && !items.some((item) => item.value.toLowerCase() === currentLower)) {
+    items.push({ label: contextWindowDisplay(current), value: current, disabled: false, title: `自定义上下文长度：${current}` });
+  }
+
+  const html = items.map((item) => {
+    const active = item.value.toLowerCase() === currentLower;
+    return `<button type="button" data-context-window="${escapeHtml(item.value)}" class="${active ? "active" : ""}" aria-pressed="${active}"${item.disabled ? " disabled" : ""} title="${escapeHtml(item.title)}">${escapeHtml(item.label)}</button>`;
+  }).join("");
+  setButtonList(el.contextWindowSeg, html, "data-context-window");
+}
+
 function syncSettingsUi() {
   el.inputModel.value = draftSettings.model;
   const activeCatalogModel = catalogModelById(draftSettings.model);
@@ -528,11 +624,30 @@ function syncSettingsUi() {
     ? modelOptionTitle(activeCatalogModel)
     : (draftSettings.model || "跟随 CodeBuddy CLI 默认模型");
 
+  const supportedEfforts = activeCatalogModel?.supportedEfforts;
+  const hasSupportedEfforts = Array.isArray(supportedEfforts) && supportedEfforts.length > 0;
+  const effortsTitle = supportedEfforts?.join("/") || "";
+  const defaultEffortTitle = `跟随 CodeBuddy CLI 默认思考强度${hasSupportedEfforts && activeCatalogModel?.defaultEffort ? "（当前模型默认：" + activeCatalogModel.defaultEffort + "）" : ""}`;
   el.effortSeg.querySelectorAll<HTMLButtonElement>("button[data-effort]").forEach((btn) => {
-    const active = (btn.dataset.effort ?? "") === draftSettings.reasoningEffort;
+    const effort = btn.dataset.effort ?? "";
+    const active = effort === draftSettings.reasoningEffort;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-pressed", String(active));
+    if (!hasSupportedEfforts) {
+      btn.disabled = false;
+      btn.title = effort ? `使用 ${effort} 思考强度（--effort ${effort}）` : "跟随 CodeBuddy CLI 默认思考强度";
+    } else if (!effort) {
+      btn.disabled = false;
+      btn.title = defaultEffortTitle;
+    } else if (supportedEfforts!.includes(effort)) {
+      btn.disabled = false;
+      btn.title = `使用 ${effort} 思考强度（当前模型支持：${effortsTitle}）`;
+    } else {
+      btn.disabled = true;
+      btn.title = `当前模型不支持 ${effort}（支持：${effortsTitle}），选「默认」将走 CLI 默认配置`;
+    }
   });
+  renderContextWindowSeg(activeCatalogModel);
 
   const ceilingRank = PERMISSION_RANK[draftSettings.permissionCeiling];
   el.permissionModeSeg.querySelectorAll<HTMLButtonElement>("button[data-permission-mode]").forEach((btn) => {
@@ -554,7 +669,13 @@ function syncSettingsUi() {
     btn.setAttribute("aria-pressed", String(active));
   });
 
-  const summaryText = `${draftSettings.model ? displayModelName(draftSettings.model) : "默认模型"} · ${draftSettings.reasoningEffort || "默认强度"} · ${permissionModeLabel(draftSettings.permissionMode)}`;
+  const contextWindow = (draftSettings.contextWindow || "").trim();
+  const summaryText = [
+    draftSettings.model ? displayModelName(draftSettings.model) : "默认模型",
+    draftSettings.reasoningEffort || "默认强度",
+    ...(contextWindow ? [contextWindowDisplay(contextWindow)] : []),
+    permissionModeLabel(draftSettings.permissionMode),
+  ].join(" · ");
   el.settingsSummary.textContent = summaryText;
   el.settingsSummary.title = summaryText;
   renderModelList();
@@ -655,6 +776,7 @@ async function saveDraftSettings(successMsg = "已保存，下一单生效") {
     ...scopeArgs(),
     model: draftSettings.model.trim(),
     reasoning_effort: draftSettings.reasoningEffort,
+    context_window: (draftSettings.contextWindow || "").trim(),
     permission_mode: draftSettings.permissionMode,
     permission_ceiling: draftSettings.permissionCeiling,
     ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
@@ -696,8 +818,19 @@ function pickModel(value: string) {
   el.modelTrigger.focus({ preventScroll: true });
   if (next === draftSettings.model) return;
   draftSettings.model = next;
+  const nextModel = catalogModelById(next);
+  const supportedEfforts = nextModel?.supportedEfforts;
+  const fallbackFields: string[] = [];
+  if (supportedEfforts?.length && draftSettings.reasoningEffort && !supportedEfforts.includes(draftSettings.reasoningEffort)) {
+    draftSettings.reasoningEffort = "";
+    fallbackFields.push("思考强度");
+  }
+  if (!isContextWindowSupported(nextModel, draftSettings.contextWindow || "")) {
+    draftSettings.contextWindow = "";
+    fallbackFields.push("上下文长度");
+  }
   if (next) recordRecentModel(next);
-  void saveDraftSettings();
+  void saveDraftSettings(fallbackFields.length ? `已保存（该模型不支持原${fallbackFields.join("/")}，已切回默认）` : "已保存，下一单生效");
 }
 
 function markdownEnabled(): boolean {
@@ -1112,7 +1245,7 @@ function renderSnapshot(snap: Snapshot) {
           </div>
           <div class="badges">
             <span class="badge board-role">${escapeHtml(j.agentName)}</span>
-            <span class="badge meta">${escapeHtml(j.modelUsed || j.model || "默认模型")}${j.reasoningEffort ? " · " + escapeHtml(j.reasoningEffort) : ""}</span>
+            <span class="badge meta">${escapeHtml(j.modelUsed || j.model || "默认模型")}${j.reasoningEffort ? " · " + escapeHtml(j.reasoningEffort) : ""}${j.contextWindow ? " · " + escapeHtml(contextWindowDisplay(j.contextWindow)) : ""}</span>
             <span class="badge ${j.permissionMode === "bypassPermissions" ? "warn" : "meta"}">${escapeHtml(permissionModeLabel(j.permissionMode))}</span>
             ${workspaceBadge(j.workspace)}
             ${whipBadge}
@@ -1163,7 +1296,7 @@ function renderSnapshot(snap: Snapshot) {
   el.detailPermBadge.hidden = detail.permissionMode !== "bypassPermissions";
   el.detailDeniedBadge.hidden = deniedCount <= 0;
   if (deniedCount > 0) el.detailDeniedBadge.textContent = `被拒 ${deniedCount} 次`;
-  el.detailMeta.textContent = `${detail.agentName} · ${permissionModeLabel(detail.permissionMode)} · ${detailModel} · 耗时 ${durText}`;
+  el.detailMeta.textContent = `${detail.agentName} · ${permissionModeLabel(detail.permissionMode)} · ${detailModel}${detail.contextWindow ? " · " + contextWindowDisplay(detail.contextWindow) : ""} · 耗时 ${durText}`;
   const usageText = formatDetailUsage(detail);
   el.detailUsage.hidden = !usageText;
   if (usageText) el.detailUsage.textContent = usageText;
@@ -1718,6 +1851,15 @@ el.effortSeg.addEventListener("click", (event) => {
   const next = btn.dataset.effort ?? "";
   if (next === draftSettings.reasoningEffort) return;
   draftSettings.reasoningEffort = next;
+  void saveDraftSettings();
+});
+
+el.contextWindowSeg.addEventListener("click", (event) => {
+  const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-context-window]");
+  if (!btn || btn.disabled) return;
+  const next = btn.dataset.contextWindow ?? "";
+  if (next === (draftSettings.contextWindow || "")) return;
+  draftSettings.contextWindow = next;
   void saveDraftSettings();
 });
 

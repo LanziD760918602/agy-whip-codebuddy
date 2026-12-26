@@ -21,6 +21,7 @@ const SNAPSHOT_RESPONSE_TRUNCATION = "\n\n…（超出侧边栏快照体积上�
 const DEFAULT_SETTINGS = {
   model: "",
   reasoningEffort: "",
+  contextWindow: "",
   permissionMode: "auto",
   permissionCeiling: "auto",
   maxWaitSeconds: 25,
@@ -33,6 +34,29 @@ const EFFORT_SCHEMA = z
   .string()
   .trim()
   .refine((value) => value === "" || /^(minimal|low|medium|high|xhigh|max)$/.test(value), "Invalid reasoning_effort");
+const CONTEXT_WINDOW_SCHEMA = z
+  .string()
+  .trim()
+  .max(24)
+  .refine((value) => {
+    const s = value.toLowerCase();
+    if (s === "" || s === "auto" || s === "default" || s === "max") return true;
+    if (!/^\d+(?:\.\d+)?[km]?$/.test(s)) return false;
+    const n = Number(s.replace(/[km]$/, ""));
+    return n > 0 && (s.endsWith("k") || s.endsWith("m") || Number.isInteger(n));
+  }, "Invalid context_window");
+
+function normalizeContextWindowSetting(value) {
+  if (typeof value !== "string") return "";
+  const s = value.trim().toLowerCase();
+  if (s === "" || s === "auto" || s === "default") return "";
+  return s;
+}
+
+function sanitizeContextWindowValue(value) {
+  const res = CONTEXT_WINDOW_SCHEMA.safeParse(value);
+  return res.success ? normalizeContextWindowSetting(res.data) : "";
+}
 const REQUIRED_SESSION_ID = z.string().refine((value) => Boolean(value.trim()), "session_id is required");
 const SESSION_ID_SCHEMA = REQUIRED_SESSION_ID.optional();
 const AGENT_NAME = z.string().trim().min(1).max(64).regex(/^[^\u0000-\u001f\u007f]+$/);
@@ -138,6 +162,7 @@ function sanitizeSettings(raw) {
   return {
     model,
     reasoningEffort: effortRes.success ? effortRes.data : DEFAULT_SETTINGS.reasoningEffort,
+    contextWindow: sanitizeContextWindowValue(obj.contextWindow),
     permissionMode: permRes.success ? permRes.data : DEFAULT_SETTINGS.permissionMode,
     permissionCeiling: ceilingRes.success ? ceilingRes.data : DEFAULT_SETTINGS.permissionCeiling,
     maxWaitSeconds: maxWait,
@@ -254,6 +279,7 @@ function sanitizeJob(raw) {
     whipCount: typeof raw.whipCount === "number" && raw.whipCount >= 0 ? raw.whipCount : 0,
     model: typeof raw.model === "string" ? raw.model : DEFAULT_SETTINGS.model,
     reasoningEffort: typeof raw.reasoningEffort === "string" ? raw.reasoningEffort : DEFAULT_SETTINGS.reasoningEffort,
+    contextWindow: sanitizeContextWindowValue(raw.contextWindow),
     cbSessionId: typeof raw.cbSessionId === "string" ? raw.cbSessionId : undefined,
     worktreeRequested: raw.worktreeRequested === true,
     permissionMode: Object.hasOwn(PERMISSION_MODE_RANK, raw.permissionMode) ? raw.permissionMode : DEFAULT_SETTINGS.permissionMode,
@@ -466,6 +492,7 @@ function summarizeJob(j, includeProgress = true) {
     whipCount: j.whipCount,
     model: j.model,
     reasoningEffort: j.reasoningEffort,
+    ...(j.contextWindow ? { contextWindow: j.contextWindow } : {}),
     permissionMode: j.permissionMode,
     modelUsed: j.modelUsed,
     creditsUsed: j.creditsUsed,
@@ -1009,7 +1036,7 @@ export {
   MAX_STORED_TURN_RESPONSE_CHARS, MAX_LATEST_RESPONSE_CHARS, MAX_SNAPSHOT_RESPONSES_BYTES, MAX_STORED_RESPONSE_CHARS,
   MAX_MODEL_RESPONSE_CHARS, MAX_DIFF_CHARS, DIFF_TRUNCATION_MARKER, HISTORY_RESPONSE_TRUNCATION,
   LATEST_RESPONSE_TRUNCATION, SNAPSHOT_RESPONSE_TRUNCATION, DEFAULT_SETTINGS,
-  EFFORT_SCHEMA, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA, AGENT_NAME,
+  EFFORT_SCHEMA, CONTEXT_WINDOW_SCHEMA, normalizeContextWindowSetting, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA, AGENT_NAME,
   PERMISSION_MODE_ENUM, PERMISSION_MODE_LABELS, PERMISSION_MODE_RANK, VALID_STATUSES,
   LAUNCH_CLAIM_DEADLINE_MS, RUNNER_HEARTBEAT_STALE_MS,
   defaultAgentName, sliceResponseText, sliceTailSurrogateSafe, truncateDiffText, truncateResponseText, archiveResponseText,

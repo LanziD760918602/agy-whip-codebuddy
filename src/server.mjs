@@ -12,13 +12,16 @@ import {
   postBoardMessage, readBoard, removeBoardPin, upsertBoardPin,
 } from "./board-store.mjs";
 import {
-  AGENT_NAME, EFFORT_SCHEMA, LAUNCH_CLAIM_DEADLINE_MS, MAX_MODEL_RESPONSE_CHARS,
+  AGENT_NAME, CONTEXT_WINDOW_SCHEMA, EFFORT_SCHEMA, LAUNCH_CLAIM_DEADLINE_MS, MAX_MODEL_RESPONSE_CHARS,
   MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, PERMISSION_MODE_ENUM, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA,
   addJobEvent, archiveResponseText, buildTurnResponse, createJobStore, defaultAgentName, findDirectWriteConflict,
-  finishJobRecord, isPidAlive, ownerPid, sliceResponseText, snapshotResponses, summarizeJob,
+  finishJobRecord, isPidAlive, normalizeContextWindowSetting, ownerPid, sliceResponseText, snapshotResponses, summarizeJob,
 } from "./job-store.mjs";
 import { collectGitInfo, worktreeGit } from "./git-workspace.mjs";
-import { loadCodebuddyModelCatalog, getCachedModelCatalog } from "./codebuddy-models.mjs";
+import {
+  formatModelCatalogForModel, loadCodebuddyModelCatalog, getCachedModelCatalog, resolveEffectiveContextWindow,
+  resolveEffectiveEffort, resolveRequestedModel,
+} from "./codebuddy-models.mjs";
 import { getCachedCodebuddyHealth, loadCodebuddyHealth } from "./codebuddy-health.mjs";
 import { getCachedCredits, isCreditsStale, loadCodebuddyCredits } from "./codebuddy-credits.mjs";
 import { createUpdateChecker, parseGithubRepoSlug } from "./update-check.mjs";
@@ -394,6 +397,7 @@ function formatJobReplyForModel(job, extraNote = "") {
     `agent_name: ${job.agentName}`,
     `status: ${job.status}`,
     `model: ${job.model || "(CLI 默认模型)"} (reasoning_effort=${job.reasoningEffort || "(默认)"})`,
+    ...(job.contextWindow ? [`context_window: ${job.contextWindow}`] : []),
     `permissionMode: ${job.permissionMode}`,
     `whip_count: ${job.whipCount}`,
   ];
@@ -444,6 +448,34 @@ function textResult(text, isError = false) {
 }
 
 const PERMISSION_DOWNGRADE_NOTE = (mode) => `注意：请求的权限档位超出侧边栏权限上限，已强制降级为 ${mode}`;
+const mergeNotes = (...notes) => notes.filter(Boolean).join("；");
+
+async function resolveModelArg(modelArg) {
+  let catalog = getCachedModelCatalog();
+  if (catalog.source === "loading") {
+    catalog = await loadCodebuddyModelCatalog().catch(() => getCachedModelCatalog());
+  }
+  return resolveRequestedModel(modelArg, catalog);
+}
+
+async function resolveEffortAndContext(rawEffort, rawContextWindow, effectiveModel) {
+  const fallbackNotes = [];
+  let effectiveEffort = typeof rawEffort === "string" ? rawEffort : "";
+  let effectiveContextWindow = normalizeContextWindowSetting(rawContextWindow);
+  if (effectiveModel && (effectiveEffort.trim() || String(rawContextWindow || "").trim())) {
+    let catalog = getCachedModelCatalog();
+    if (catalog.source === "loading") {
+      catalog = await loadCodebuddyModelCatalog().catch(() => getCachedModelCatalog());
+    }
+    const effortRes = resolveEffectiveEffort(effectiveEffort, effectiveModel, catalog);
+    const ctxRes = resolveEffectiveContextWindow(rawContextWindow, effectiveModel, catalog);
+    effectiveEffort = effortRes.effort;
+    effectiveContextWindow = ctxRes.contextWindow;
+    if (effortRes.note) fallbackNotes.push(effortRes.note);
+    if (ctxRes.note) fallbackNotes.push(ctxRes.note);
+  }
+  return { effectiveEffort, effectiveContextWindow, fallbackNotes };
+}
 const REQUIRED_ABSOLUTE_CWD = z
   .string()
   .trim()
@@ -489,6 +521,7 @@ server.registerTool(
       session_id: SESSION_ID_SCHEMA
         .describe("Current Antigravity Conversation ID so the side pane displays only this session's jobs by default."),
       job_id: z.string().optional().describe("Optional job_id to focus in the monitor UI"),
+      include_models: z.boolean().optional().describe("Set true ONLY when selecting or comparing specific CodeBuddy models (e.g. multi-model task routing); omit or false by default to avoid extra context."),
     },
     _meta: {
       ui: { resourceUri: APP_URI },
@@ -505,7 +538,17 @@ server.registerTool(
     assertConversationScope(sid, extra);
     const snap = buildCompactSnapshot(args.job_id, sid);
     const s = snap.settings;
-    const summary = `CodeBuddy 监工面板已刷新 | 默认配置: ${s.model || "跟随 CodeBuddy 默认模型"} (effort=${s.reasoningEffort || "默认"}, 权限=${s.permissionMode}, 上限=${s.permissionCeiling}) | 本会话任务: ${snap.counts.session} / 全部: ${snap.counts.all} (施工中: ${snap.engine.runningJobs})`;
+    const summary = `CodeBuddy 监工面板已刷新 | 默认配置: ${s.model || "跟随 CodeBuddy 默认模型"} (effort=${s.reasoningEffort || "默认"}${s.contextWindow ? `, ctx=${s.contextWindow}` : ""}, 权限=${s.permissionMode}, 上限=${s.permissionCeiling}) | 本会话任务: ${snap.counts.session} / 全部: ${snap.counts.all} (施工中: ${snap.engine.runningJobs})`;
+    if (args.include_models === true) {
+      let catalog = getCachedModelCatalog();
+      if (catalog.source === "loading") {
+        catalog = await loadCodebuddyModelCatalog().catch(() => getCachedModelCatalog());
+      }
+      return {
+        content: [{ type: "text", text: `${summary}\n${formatModelCatalogForModel(catalog)}` }],
+        structuredContent: { ...snap, models: catalog.models },
+      };
+    }
     return {
       content: [{ type: "text", text: summary }],
       structuredContent: snap,
@@ -533,9 +576,12 @@ server.registerTool(
       permission_mode: PERMISSION_MODE_ENUM.optional().describe(
         "read-only (read/search + isolated blackboard MCP only, parallel-safe), acceptEdits (file edits auto-approved), auto (default, AI auto-approves regular prompts), bypassPermissions (skip regular approvals, CLI HIGH/CRITICAL guard retained; needs ceiling allowance). Capped by sidebar permission ceiling."
       ),
-      model: z.string().optional().describe("Optional one-off model override; omit to use saved default or CodeBuddy CLI default."),
+      model: z.string().optional().describe("Optional one-off model override (exact ID or official name; call open_codebuddy_monitor(include_models=true) for full list); omit to use saved/CLI default."),
       reasoning_effort: EFFORT_SCHEMA.optional().describe(
         "Optional one-off reasoning effort override (minimal|low|medium|high|xhigh|max or empty); omit to follow saved default."
+      ),
+      context_window: CONTEXT_WINDOW_SCHEMA.optional().describe(
+        "Optional one-off context window budget (--context-window, e.g. 300k, 600k, 1m, max); omit to use saved/CLI default."
       ),
       max_turns: z.number().int().min(1).max(200).optional().describe("Optional max agent turns per CLI run (--max-turns, 1-200)."),
       autocompact: z.string().trim().max(32).optional().describe("Optional autocompact threshold (--autocompact); omitted or 'auto' uses CLI default."),
@@ -554,13 +600,24 @@ server.registerTool(
     if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
       return textResult(`工作目录不存在或不是目录: ${resolvedCwd}`, true);
     }
+    let modelNote = "";
+    let resolvedModelId;
+    if (args.model !== undefined && args.model.trim()) {
+      const resolved = await resolveModelArg(args.model.trim());
+      if (!resolved.ok) return textResult(resolved.error, true);
+      resolvedModelId = resolved.modelId;
+      modelNote = resolved.note || "";
+    }
+
     const settings = store.refreshSettings();
     const { permissionMode: effectivePermissionMode, downgraded } = store.enforcePermissionCeiling(
       args.permission_mode ?? settings.permissionMode
     );
 
-    const effectiveModel = (args.model !== undefined ? args.model : settings.model || "").trim();
-    const effectiveEffort = args.reasoning_effort !== undefined ? args.reasoning_effort : (settings.reasoningEffort || "");
+    const effectiveModel = resolvedModelId !== undefined ? resolvedModelId : (args.model !== undefined ? args.model : settings.model || "").trim();
+    const rawEffort = args.reasoning_effort !== undefined ? args.reasoning_effort : (settings.reasoningEffort || "");
+    const rawContextWindow = args.context_window !== undefined ? args.context_window : (settings.contextWindow || "");
+    const { effectiveEffort, effectiveContextWindow, fallbackNotes } = await resolveEffortAndContext(rawEffort, rawContextWindow, effectiveModel);
     const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
     const worktree = Boolean(args.worktree);
 
@@ -580,6 +637,7 @@ server.registerTool(
       whipCount: 0,
       model: effectiveModel,
       reasoningEffort: effectiveEffort,
+      contextWindow: effectiveContextWindow,
       permissionMode: effectivePermissionMode,
       cbSessionId: crypto.randomUUID(),
       worktreeRequested: worktree,
@@ -596,7 +654,9 @@ server.registerTool(
     addJobEvent(
       job,
       "dispatch",
-      `agent=${job.agentName} · model=${effectiveModel || "default"} · effort=${effectiveEffort || "default"} · permission=${effectivePermissionMode}${
+      `agent=${job.agentName} · model=${effectiveModel || "default"} · effort=${effectiveEffort || "default"}${
+        effectiveContextWindow ? ` · ctx=${effectiveContextWindow}` : ""
+      } · permission=${effectivePermissionMode}${
         downgraded ? " (已按权限上限降级)" : ""
       }${worktree ? " · worktree" : ""}`
     );
@@ -605,7 +665,7 @@ server.registerTool(
     try {
       store.writeTurnInput(jobId, 0, launchNonce, {
         version: 1, jobId, whipCount: 0, launchNonce, prompt: args.prompt,
-        worktree, isWhip: false,
+        worktree, isWhip: false, contextWindow: effectiveContextWindow,
         ...(args.max_turns !== undefined ? { maxTurns: args.max_turns } : {}),
         ...(args.autocompact !== undefined ? { autocompact: args.autocompact } : {}),
       });
@@ -630,7 +690,7 @@ server.registerTool(
     const launchFailed = launchRunner(job);
     if (!launchFailed && waitSec > 0) await store.waitForTurnCompletion(jobId, 0, waitSec);
 
-    const extraNote = downgraded ? PERMISSION_DOWNGRADE_NOTE(effectivePermissionMode) : "";
+    const extraNote = mergeNotes(downgraded ? PERMISSION_DOWNGRADE_NOTE(effectivePermissionMode) : "", modelNote, ...fallbackNotes);
     const latest = findJob(jobId, sid);
     return textResult(formatJobReplyForModel(latest || job, extraNote), launchFailed);
   }
@@ -649,6 +709,9 @@ server.registerTool(
       permission_mode: PERMISSION_MODE_ENUM.optional().describe("Optional permission mode for this rework turn (capped by ceiling)."),
       model: z.string().optional().describe("Optional model override for this rework turn."),
       reasoning_effort: EFFORT_SCHEMA.optional().describe("Optional effort override for this rework turn."),
+      context_window: CONTEXT_WINDOW_SCHEMA.optional().describe(
+        "Optional one-off context window budget (--context-window, e.g. 300k, 600k, 1m, max); omit to use saved/CLI default."
+      ),
       max_turns: z.number().int().min(1).max(200).optional().describe("Optional max agent turns (--max-turns, 1-200)."),
       autocompact: z.string().trim().max(32).optional().describe("Optional autocompact threshold (--autocompact); omitted or 'auto' uses CLI default."),
       wait_seconds: z.number().min(0).max(50).optional().describe("Max seconds to wait synchronously (default 25)."),
@@ -657,6 +720,21 @@ server.registerTool(
   async (args, extra) => {
     const sid = extractSessionId(args.session_id, extra);
     assertConversationScope(sid, extra);
+    let modelNote = "";
+    let resolvedModelId;
+    if (args.model !== undefined && args.model.trim()) {
+      const resolved = await resolveModelArg(args.model.trim());
+      if (!resolved.ok) return textResult(resolved.error, true);
+      resolvedModelId = resolved.modelId;
+      modelNote = resolved.note || "";
+    }
+
+    const preTarget = store.loadJobs().find((j) => j.jobId === args.job_id);
+    const preModel = resolvedModelId !== undefined ? resolvedModelId : (args.model !== undefined ? args.model.trim() : (preTarget?.model || ""));
+    const rawEffort = args.reasoning_effort !== undefined ? args.reasoning_effort : (preTarget?.reasoningEffort || "");
+    const rawContextWindow = args.context_window !== undefined ? args.context_window : (preTarget?.contextWindow || "");
+    const { effectiveEffort, effectiveContextWindow, fallbackNotes } = await resolveEffortAndContext(rawEffort, rawContextWindow, preModel);
+
     const settings = store.refreshSettings();
 
     const launchNonce = crypto.randomBytes(12).toString("hex");
@@ -703,8 +781,10 @@ server.registerTool(
         }
 
         target.permissionMode = effectiveMode;
-        if (args.model !== undefined) target.model = args.model.trim();
-        if (args.reasoning_effort !== undefined) target.reasoningEffort = args.reasoning_effort;
+        if (resolvedModelId !== undefined) target.model = resolvedModelId;
+        else if (args.model !== undefined) target.model = args.model.trim();
+        target.reasoningEffort = effectiveEffort;
+        target.contextWindow = effectiveContextWindow;
         const previous = target.responses.find(({ whipCount }) => whipCount === target.whipCount);
         if (previous && target.lastResponse.length > previous.text.length) {
           previous.text = archiveResponseText(target.lastResponse);
@@ -716,7 +796,7 @@ server.registerTool(
         nextWhip = target.whipCount + 1;
         store.writeTurnInput(jobId, nextWhip, launchNonce, {
           version: 1, jobId, whipCount: nextWhip, launchNonce, prompt: args.prompt,
-          worktree: false, isWhip: true,
+          worktree: false, isWhip: true, contextWindow: effectiveContextWindow,
           ...(args.max_turns !== undefined ? { maxTurns: args.max_turns } : {}),
           ...(args.autocompact !== undefined ? { autocompact: args.autocompact } : {}),
         });
@@ -753,7 +833,7 @@ server.registerTool(
     const launchFailed = launchRunner(job);
     if (!launchFailed && waitSec > 0) await store.waitForTurnCompletion(job.jobId, nextWhip, waitSec);
 
-    const extraNote = downgraded ? PERMISSION_DOWNGRADE_NOTE(job.permissionMode) : "";
+    const extraNote = mergeNotes(downgraded ? PERMISSION_DOWNGRADE_NOTE(job.permissionMode) : "", modelNote, ...fallbackNotes);
     const latest = findJob(job.jobId, sid);
     return textResult(formatJobReplyForModel(latest || job, extraNote), launchFailed);
   }
@@ -1141,6 +1221,7 @@ server.registerTool(
     inputSchema: {
       model: z.string().max(120).optional(),
       reasoning_effort: EFFORT_SCHEMA.optional(),
+      context_window: CONTEXT_WINDOW_SCHEMA.optional(),
       permission_mode: PERMISSION_MODE_ENUM.optional(),
       permission_ceiling: PERMISSION_MODE_ENUM.optional(),
       render_markdown: z.boolean().optional(),
@@ -1155,6 +1236,7 @@ server.registerTool(
       store.updateSettingsLocked((next) => {
         if (args.model !== undefined) next.model = args.model.trim();
         if (args.reasoning_effort !== undefined) next.reasoningEffort = args.reasoning_effort;
+        if (args.context_window !== undefined) next.contextWindow = normalizeContextWindowSetting(args.context_window);
         if (args.permission_mode !== undefined) next.permissionMode = args.permission_mode;
         if (args.permission_ceiling !== undefined) next.permissionCeiling = args.permission_ceiling;
         if (args.render_markdown !== undefined) next.renderMarkdown = args.render_markdown;

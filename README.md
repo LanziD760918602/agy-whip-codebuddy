@@ -24,8 +24,8 @@
       <sub><b>模型与权限配置</b>（搜索/最近使用、即选即存、积分胶囊）</sub>
     </td>
     <td align="center" width="33%">
-      <img src="./assets/preview-monitor.png" alt="任务监控与实时事件流" /><br/>
-      <sub><b>任务监控</b>（Worktree 并行、实时事件、抽鞭子返工）</sub>
+      <img src="./assets/preview-monitor.png" alt="多模型任务监控、上下文长度与实时事件流" /><br/>
+      <sub><b>任务监控与动态配置</b>（思考强度适配、上下文长度、多模型并行）</sub>
     </td>
     <td align="center" width="33%">
       <img src="./assets/preview-board.png" alt="协作黑板深色主题" /><br/>
@@ -83,6 +83,7 @@ npm run deploy
 - **只读审查**：`让 CodeBuddy 只读审查一下当前目录的改动，重点检查并发和边界条件。`
 - **派活施工 + 验收**：`让 CodeBuddy 实现这个需求并补全测试，完成后你帮我审 git diff 并复跑测试验收。`
 - **多任务并行**：`把前后端拆开，用 worktree 让 CodeBuddy 并行施工，先在协作黑板写清接口契约。`
+- **多模型分工**：`前端用 Kimi-K3、后端用 deepseek v4.1 flash，让 CodeBuddy 并行分派两个任务施工，完成后你统一验收。`
 - **平级讨论**：`以只读模式拉 CodeBuddy 一起讨论这个方案的取舍，结论同步到协作黑板。`
 - **返工（抽鞭子）**：直接说 `让 CodeBuddy 按这几点意见返工`，或在侧边栏任务卡片底部输入整改要求点 **「发回对话抽鞭子」**。
 
@@ -93,7 +94,7 @@ npm run deploy
 - **原生零侵入 & 按需触发**：遵循 Antigravity 标准插件与 MCP Apps 协议，不改 `app.asar`；平时零上下文注入，未安装/未登录引导仅在侧边栏按需显示。
 - **轻量秒开**：零外部运行时依赖的前端面板（单文件约 206 KB）+ 非阻塞 MCP 握手，打开面板先出状态再后台异步刷新 CLI 与账本。
 - **施工 + 会诊双模式**：支持子代理写代码、`--resume` 连续返工、Git Worktree 并行隔离，也支持只读模式通过协作黑板多轮双向讨论。
-- **官方模型目录 & 即选即存**：动态读取 `codebuddy --help`、官方模型名称/积分倍率与 `~/.codebuddy/models.json` 自定义模型（白名单读取，绝不触碰 Key/Token），右侧独立「最近使用」栏，思考强度与权限档位点选即存。
+- **官方模型目录 & 动态配置即选即存**：动态读取 `codebuddy --help`、官方模型名称/倍率与 `~/.codebuddy/models.json` 自定义模型（白名单读取，绝不触碰 Key/Token）；支持多子任务按模型分工与自然语言别名消歧，思考强度与上下文长度（`--context-window`）按所选模型动态适配、不适配时自动回退 CLI 默认。
 - **本地积分消耗统计**：顶部胶囊条直接展示本机 CLI 账本（`~/.codebuddy/projects/*/*.jsonl`）精确去重后的今日 / 近 7 日积分消耗，以及单任务积分与缓存命中率。
 - **稳健运行 & 自动查更新**：后台双 fork 脱离宿主（重开面板不中断任务）、事件驱动唤醒、权限上限锁 + 同目录写互斥，并每 6 小时静默检查 GitHub Releases 新版本（可设 `CODEBUDDY_OVERSEER_DISABLE_UPDATE_CHECK=1` 关闭）。
 
@@ -146,9 +147,10 @@ npm run deploy
 ## 本地开发与测试
 
 ```bash
-npm test           # 运行全部自动化测试（纯本地 fake CLI，不消耗额度）
-npm run build:ui   # 重新打包侧边栏 dist/monitor.html
-npm run deploy     # 构建并同步部署到本地 Antigravity 插件目录
+npm test               # 运行全部自动化测试（纯本地 fake CLI，不消耗额度）
+npm run build:ui       # 重新打包侧边栏 dist/monitor.html
+npm run preview:assets # 一键重新生成 README 3 张高清脱敏预览图（详见 docs/readme-preview/）
+npm run deploy         # 构建并同步部署到本地 Antigravity 插件目录
 ```
 
 ---

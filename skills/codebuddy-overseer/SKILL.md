@@ -26,7 +26,7 @@ explicitly requested CodeBuddy / WorkBuddy Code CLI.
 ## Mounted MCP Tools
 
 - 打开面板、派单、查询时都传当前 Antigravity 会话 ID（`<user_information>` 里的 `Conversation ID`）作为 `session_id`，保证侧边栏与黑板按当前会话隔离。
-- `open_codebuddy_monitor`：打开或刷新侧边栏「CodeBuddy 监工」面板。入参 `session_id`、可选 `job_id`。
+- `open_codebuddy_monitor`：打开或刷新侧边栏「CodeBuddy 监工」面板。入参 `session_id`、可选 `job_id`、可选 `include_models`（仅需选模或多模型分派时传 `true` 获取紧凑模型清单，日常省略）。
   - 首次准备派单前建议先调用一次 `open_codebuddy_monitor(session_id=<Conversation ID>)` 绑定侧边栏面板；用户想看实时进度时也调它。
 - `codebuddy_dispatch`：新起一个 CodeBuddy 任务。入参：
   - `prompt`（必填，结构化任务书）、`session_id`（必填，当前 Conversation ID）、`cwd`（**必填绝对路径**，按下方「Workspace Selection Rules」传入，严禁省略或传相对路径）
@@ -37,11 +37,12 @@ explicitly requested CodeBuddy / WorkBuddy Code CLI.
     - `auto`：默认施工档，AI 自动审批常规写/Bash 请求，保留本机原有 MCP。
     - `bypassPermissions`：完全权限档，传给 CLI `--permission-mode bypassPermissions`（跳过常规审批，保留 CLI 内置 HIGH/CRITICAL 极高危防护）。仅在用户明确要求且侧边栏「最高权限上限」已调到 `bypassPermissions` 时可用，否则会被上限降级。
   - `model`、`reasoning_effort`（`minimal|low|medium|high|xhigh|max`）：仅在用户要求临时覆盖时传；省略即使用侧边栏默认（默认留空 = 跟随 CodeBuddy CLI 默认模型与强度）。侧边栏模型下拉菜单可实时刷新 CLI 官方与本地自定义模型，也可输入自定义模型 ID 兜底。
+  - `context_window`（可选，透传 `--context-window`）：如 `300k`、`600k`、`1m`、`max` 或正整数字符串；仅在用户明确要求临时覆盖上下文长度时传，省略即沿用侧边栏默认（目标模型不适配时后端自动回退 CLI 默认）。
   - `max_turns`（可选整数 1–200）：透传 `--max-turns`，限制单轮最大代理循环轮数，适合防止开放式讨论或探索失控。
   - `autocompact`（可选字符串，最大 32 字符）：非空且非 `"auto"` 时透传 `--autocompact`（如上下文阈值配置）；默认不传跟随 CLI。
   - `worktree`（默认 false）：为 true 时从仓库 `HEAD` 创建独立 detached worktree 施工，适合多个写任务并行。
   - `wait_seconds`（默认取设置，通常 25，上限 50）。
-- `codebuddy_whip`：在已有任务上返工或发起下一轮讨论（底层 `codebuddy --resume <cbSessionId>`）。入参 `job_id`、`session_id`、`prompt`，可选 `permission_mode`、`model`、`reasoning_effort`、`max_turns`、`autocompact`、`wait_seconds`。任务仍在运行时不能返工，需先完成或中止。`session_id` 与任务所属会话不一致（或任务开了黑板却漏传 `session_id`）时会返回明确报错，不会误当作任务不存在。
+- `codebuddy_whip`：在已有任务上返工或发起下一轮讨论（底层 `codebuddy --resume <cbSessionId>`）。入参 `job_id`、`session_id`、`prompt`，可选 `permission_mode`、`model`、`reasoning_effort`、`context_window`（可选，透传 `--context-window`）、`max_turns`、`autocompact`、`wait_seconds`。任务仍在运行时不能返工，需先完成或中止。`session_id` 与任务所属会话不一致（或任务开了黑板却漏传 `session_id`）时会返回明确报错，不会误当作任务不存在。
 - `codebuddy_status`：读取任务状态、最终回复、`git diff --stat` 与 `changed_files`（含 `??` 新建未跟踪文件列表）。省略 `job_id` 列出最近任务；可传 `wait_seconds` 短等。
 - `codebuddy_trace(job_id, session_id, types?, offset?, limit?)`：按需读取带时间戳的执行事件。核查执行过程时传 `types: ["cmd","patch","tool","search","error"]`；用返回的 `next_offset` 作为下一页 `offset`（`limit` 默认 30，最大 100）。深度思考阶段会产生节流后的 `think` 事件，可用于确认长思考未卡死。
 - `codebuddy_abort(job_id, session_id, reason?)`：向后台 Runner 发送急停信号并杀掉 CodeBuddy 子进程树，`reason` 会保留在任务错误信息中。
@@ -59,6 +60,13 @@ explicitly requested CodeBuddy / WorkBuddy Code CLI.
    - 所有拆出的子任务共用当前 `session_id` 与**协作黑板**（`board_pin` 定契约、`board_post` 交接结果），最后由主代理统一整合验收（无需用户另开窗口；若需彻底隔离上下文也可由用户自行分对话执行）。
 4. **规则 4｜完全权限极简规则（开启 `bypassPermissions` 时适用）**：当本次任务以完全权限（`bypassPermissions`）执行时，**仅遵守规则 1**——`cwd` 固定保持为当前 Antigravity 对话所选工作区，无需为跨目录读写切换 `cwd` 或按目录拆单，直接让 CodeBuddy 凭绝对路径访问其他目标目录即可。（仅当明确需要对某个外部 Git 仓库开启 `worktree: true` 或在侧边栏采集该外部仓库的 `git diff` 时，才说明后切至该外部仓库根。）
 
+## Multi-Model Routing Rules（多模型分派规则）
+
+1. **默认不乱换**：用户未提模型时，严禁传 `model` 或 `include_models: true`，直接沿用侧边栏默认模型。
+2. **用户点名模型 → 查表精准分派**：用户明确指定模型（含多子任务异构分派，如前端用 A 模型、后端用 B 模型）时，先调 `open_codebuddy_monitor(session_id=<Conversation ID>, include_models=true)` 查精确 ID（严禁自己跑 shell `codebuddy --help` 猜），再分别调 `codebuddy_dispatch` 传准确 `model`（同仓库多写者配 `worktree: true` 与 `board_pin` 契约）；官方与本地自定义同名时默认选官方，除非用户明确指定本地模型。
+3. **用户授权自主搭配 → 看定位与倍率选型**：仅当用户明确要求按任务专长帮忙挑/搭配模型时，调 `open_codebuddy_monitor(session_id=<Conversation ID>, include_models=true)` 参考官方定位（描述）与积分倍率（credits）选型，并在派单说明中向用户明示所选模型与倍率。
+4. **强度与上下文不擅自指定**：除非用户明确指定思考强度（`reasoning_effort`）或上下文长度（`context_window`），严禁主 Agent 擅自传这两个参数（省略即沿用侧边栏默认；目标模型不适配时后端会自动回退为 CLI 默认并在 note 中说明）。
+
 ## 并发写冲突规则
 
 - 同一个 `cwd` 下，非 worktree 且非只读的运行中任务最多一个：重复派单会被拒绝并返回 `同一工作目录已有施工任务正在运行`。
@@ -68,7 +76,7 @@ explicitly requested CodeBuddy / WorkBuddy Code CLI.
 ## Parallel Delegation
 
 1. 拆分独立工作面，用 `board_pin` 写清接口契约、文件归属与各自验证命令。
-2. 用相同 `session_id`、不同 `agent_name`、`wait_seconds: 0` 并行派发。多个写者传 `worktree: true`（非 git 目录与只读任务会自动跳过 worktree）。任务书里提醒 worker 先读黑板契约，完成后发 `handoff`，有疑问发 `question` 或 `blocker` 给 `overseer`。
+2. 用相同 `session_id`、不同 `agent_name`、`wait_seconds: 0` 并行派发。多个写者传 `worktree: true`（非 git 目录与只读任务会自动跳过 worktree）；不同子任务可按 Multi-Model Routing Rules 分别传入不同 `model`。任务书里提醒 worker 先读黑板契约，完成后发 `handoff`，有疑问发 `question` 或 `blocker` 给 `overseer`。
 3. 需要同时等待多个任务时，用返回的 `<waiter-path>` 与 `<data-dir>` 合并成一条命令（`--jobs id1:0,id2:0 --mode any|all`）。也可追加 `--board-session <Conversation ID> --board-since <seq>` 在收到给 overseer 的新消息/提问/阻塞时唤醒；收到 `board_alert` 后读黑板处理并推进游标。
 4. 黑板留言是异步的，不会自动唤醒已空闲的 worker。需要空闲 worker 响应留言时，用 `codebuddy_whip` 带上它的 `job_id` 让它读黑板。自动 handoff 默认最多 2 跳、硬上限 3 跳，到顶由主代理接手或向用户报告阻塞。
 5. 主代理逐个检查各 worktree 的改动（注意新建未跟踪文件只在 `changedFiles` 中出现，不在 `git diff` 正文里）、合并回原仓库并亲自验证后，调用 `codebuddy_worktree_cleanup`。

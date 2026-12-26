@@ -117,6 +117,13 @@ export function buildCodebuddyTurnArgs(job, turn, { boardScriptPath, nodePath = 
   if (model) args.push("--model", model);
   if (effort) args.push("--effort", effort);
 
+  const rawContextWindow = turn.contextWindow ?? job.contextWindow;
+  const ctxLower = typeof rawContextWindow === "string" ? rawContextWindow.trim().toLowerCase() : "";
+  const contextWindow = ctxLower === "auto" || ctxLower === "default" ? "" : ctxLower;
+  if (contextWindow && /^(?:max|\d+(?:\.\d+)?[km]?)$/.test(contextWindow) && (contextWindow === "max" || parseFloat(contextWindow) > 0)) {
+    args.push("--context-window", contextWindow);
+  }
+
   const maxTurns = Number(turn.maxTurns ?? turn.max_turns);
   if (Number.isInteger(maxTurns) && maxTurns > 0) args.push("--max-turns", String(maxTurns));
   if (typeof turn.autocompact === "string" && turn.autocompact.trim() && turn.autocompact.trim() !== "auto") {

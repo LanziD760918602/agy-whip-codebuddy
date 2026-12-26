@@ -1,0 +1,298 @@
+// Sanitized demo snapshot & catalog data for generating README preview screenshots.
+// Keep all paths, session IDs, model names and credits 100% synthetic (never use personal paths or real tokens).
+
+export const DEMO_SESSION_ID = "demo-fullstack-session";
+
+export const DEMO_RECENT_MODELS = [
+  "kimi-k3.2-flash",
+  "minimax-m4",
+  "deepseek-v4.1-flash",
+  "qwen4-max",
+];
+
+export const DEMO_MODEL_CATALOG = {
+  source: "codebuddy --help",
+  fetchedAt: "2026-12-26T06:00:00.000Z",
+  models: [
+    {
+      id: "hy4.1-flash",
+      name: "Hy4.1 flash",
+      custom: false,
+      credits: "免费",
+      contextWindow: 960000,
+      defaultContextLength: 300000,
+      supportedContextLengths: [300000, 600000, 960000],
+      defaultEffort: "high",
+      supportedEfforts: ["high"],
+      descriptionZh: "更轻量、更高效的日常主力模型，适合高频场景",
+    },
+    {
+      id: "kimi-k3.2-flash",
+      name: "Kimi-K3.2-Flash",
+      custom: false,
+      credits: "x0.10",
+      contextWindow: 1000000,
+      defaultEffort: "high",
+      supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+      descriptionZh: "速度、成本与性能均衡的日常高频主力模型",
+    },
+    {
+      id: "deepseek-v4.1-flash",
+      name: "DeepSeek-V4.1-Flash",
+      custom: false,
+      credits: "x0.11",
+      contextWindow: 1000000,
+      defaultEffort: "high",
+      supportedEfforts: ["low", "high", "max"],
+      descriptionZh: "支持 1M 上下文窗口，高性价比后端与工程推理模型",
+    },
+    {
+      id: "minimax-m4",
+      name: "MiniMax-M4",
+      custom: false,
+      credits: "x0.35",
+      contextWindow: 1000000,
+      defaultEffort: "high",
+      supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+      descriptionZh: "长程编码与前端交互表现突出的旗舰模型",
+    },
+    {
+      id: "qwen4-max",
+      name: "Qwen4-Max",
+      custom: false,
+      credits: "x0.53",
+      contextWindow: 1000000,
+      defaultContextLength: 300000,
+      supportedContextLengths: [300000, 600000, 1000000],
+      defaultEffort: "high",
+      supportedEfforts: ["low", "high", "xhigh"],
+      descriptionZh: "原生视觉能力与百万上下文旗舰大模型",
+    },
+    {
+      id: "glm-5.4",
+      name: "GLM-5.4",
+      custom: false,
+      credits: "x0.69",
+      contextWindow: 1000000,
+      defaultContextLength: 300000,
+      supportedContextLengths: [300000, 600000, 1000000],
+      defaultEffort: "high",
+      supportedEfforts: ["low", "high", "max"],
+      descriptionZh: "原生多模态模型，擅长视觉理解与专业任务",
+    },
+    {
+      id: "kimi-k3-2",
+      name: "Kimi-K3",
+      custom: false,
+      credits: "x1.62",
+      contextWindow: 1000000,
+      defaultEffort: "medium",
+      descriptionZh: "擅长大型代码库开发与复杂长程自主任务",
+    },
+    {
+      id: "custom-local:DeepSeek-V4.1-Flash",
+      name: "DeepSeek-V4.1-Flash",
+      custom: true,
+      contextWindow: 262144,
+    },
+  ],
+};
+
+export function createDemoSnapshot({ version = "0.2.0", scene = "monitor" } = {}) {
+  const isModelsScene = scene === "models";
+  const settings = isModelsScene
+    ? {
+        model: "qwen4-max",
+        reasoningEffort: "xhigh",
+        contextWindow: "600k",
+        permissionMode: "auto",
+        permissionCeiling: "auto",
+        maxWaitSeconds: 25,
+        renderMarkdown: true,
+        revision: 3,
+      }
+    : {
+        model: "qwen4-max",
+        reasoningEffort: "high",
+        contextWindow: "600k",
+        permissionMode: "auto",
+        permissionCeiling: "bypassPermissions",
+        maxWaitSeconds: 25,
+        renderMarkdown: true,
+        revision: 4,
+      };
+
+  const feJob = {
+    jobId: "cb_demo_fe_01",
+    sessionId: DEMO_SESSION_ID,
+    agentName: "frontend-dev",
+    worktreePath: "/workspace/demo-webapp/.worktrees/cb_demo_fe_01",
+    workspace: {
+      kind: "worktree",
+      label: "demo-webapp",
+      shortPath: "…/demo-webapp/.worktrees/cb_demo_fe_01",
+      copyPath: "/workspace/demo-webapp/.worktrees/cb_demo_fe_01",
+    },
+    canDelete: false,
+    threadId: "44fe97cc-ab99-4b85-b069-39c0d89bb6a5",
+    title: "前端工作台页面与主题自适应实现",
+    cwd: "/workspace/demo-webapp/.worktrees/cb_demo_fe_01",
+    status: "completed",
+    whipCount: 1,
+    model: "minimax-m4",
+    modelUsed: "minimax-m4",
+    reasoningEffort: "xhigh",
+    contextWindow: "600k",
+    permissionMode: "auto",
+    creditsUsed: 18.4,
+    durationMs: 46800,
+    startedAt: "2026-12-26T05:40:00.000Z",
+    updatedAt: "2026-12-26T05:40:47.000Z",
+    finishedAt: "2026-12-26T05:40:47.000Z",
+    eventCount: 7,
+    deniedToolCount: 0,
+    tokenUsage: {
+      input_tokens: 42800,
+      output_tokens: 6150,
+      cache_read_input_tokens: 168000,
+    },
+    events: [
+      { ts: "2026-12-26T05:40:01.000Z", type: "dispatch", text: "agent=frontend-dev · model=minimax-m4 · effort=xhigh · ctx=600k · permission=auto · worktree" },
+      { ts: "2026-12-26T05:40:03.000Z", type: "worktree", text: "已创建独立 worktree（基于 HEAD）" },
+      { ts: "2026-12-26T05:40:06.000Z", type: "tool", text: "board_read 读取置顶契约 api-contract" },
+      { ts: "2026-12-26T05:40:21.000Z", type: "patch", text: "更新 src/web/Dashboard.tsx 与响应式胶囊样式" },
+      { ts: "2026-12-26T05:40:38.000Z", type: "cmd", text: "npm run build && npm test → 24 passed" },
+      { ts: "2026-12-26T05:40:45.000Z", type: "tool", text: "board_post 向 @overseer 发送 handoff 交接" },
+      { ts: "2026-12-26T05:40:47.000Z", type: "done", text: "第 1 鞭验收修复已完成，等待主代理合并" },
+    ],
+    changedFiles: [
+      { status: "M", path: "src/web/Dashboard.tsx", fileUri: "file:///workspace/demo-webapp/src/web/Dashboard.tsx" },
+      { status: "M", path: "src/web/styles.css", fileUri: "file:///workspace/demo-webapp/src/web/styles.css" },
+      { status: "??", path: "src/web/components/MetricPill.tsx", fileUri: "file:///workspace/demo-webapp/src/web/components/MetricPill.tsx" },
+    ],
+    diffStat: " src/web/Dashboard.tsx | 84 +++++++++++++++++++++++++++++++++++-------\n src/web/styles.css    | 42 +++++++++++++++++++--\n 2 files changed, 114 insertions(+), 12 deletions(-)",
+  };
+
+  const beJob = {
+    jobId: "cb_demo_be_02",
+    sessionId: DEMO_SESSION_ID,
+    agentName: "backend-dev",
+    worktreePath: "/workspace/demo-webapp/.worktrees/cb_demo_be_02",
+    workspace: {
+      kind: "worktree",
+      label: "demo-webapp",
+      shortPath: "…/demo-webapp/.worktrees/cb_demo_be_02",
+      copyPath: "/workspace/demo-webapp/.worktrees/cb_demo_be_02",
+    },
+    canDelete: false,
+    threadId: "b91087be-770b-411a-b3a4-fdc0a3c581d6",
+    title: "后端 REST API 路由与边界单测实现",
+    cwd: "/workspace/demo-webapp/.worktrees/cb_demo_be_02",
+    status: "running",
+    whipCount: 0,
+    model: "deepseek-v4.1-flash",
+    modelUsed: "deepseek-v4.1-flash",
+    reasoningEffort: "",
+    contextWindow: "600k",
+    permissionMode: "auto",
+    creditsUsed: 4.6,
+    startedAt: new Date(Date.now() - 28_000).toISOString(),
+    updatedAt: new Date(Date.now() - 2_000).toISOString(),
+    eventCount: 4,
+  };
+
+  const board = {
+    sessionId: DEMO_SESSION_ID,
+    seq: 4,
+    pins: [
+      {
+        key: "api-contract",
+        title: "全栈接口契约与模型分工",
+        updatedBy: "overseer",
+        content:
+          "- `frontend-dev`（`minimax-m4`）：负责 `src/web/*` 仪表盘与指标胶囊 UI\n- `backend-dev`（`deepseek-v4.1-flash`）：负责 `src/api/metrics.ts` 汇总接口\n- 返回结构：`{ today: number, week: number, updatedAt: string }`",
+      },
+    ],
+    messages: [
+      {
+        id: "m1",
+        from: "backend-dev",
+        to: "overseer",
+        type: "note",
+        ts: "2026-12-26T05:40:18.000Z",
+        body: "已完成 `GET /api/metrics` 聚合查询与空目录边界兜底，正在补充单元测试。",
+      },
+      {
+        id: "m2",
+        from: "frontend-dev",
+        to: "overseer",
+        type: "handoff",
+        ts: "2026-12-26T05:40:45.000Z",
+        body: "前端组件已按 `api-contract` 完成对接并跑通 `npm run build && npm test`（24 passed），可审查 worktree diff。",
+      },
+      {
+        id: "m3",
+        from: "overseer",
+        to: "all",
+        type: "review",
+        ts: "2026-12-26T05:40:52.000Z",
+        body: "前端 diff 与样式已通过复核，等 `backend-dev` 跑完集成测试后统一合并回主分支。",
+      },
+    ],
+  };
+
+  return {
+    version,
+    engine: {
+      state: "idle",
+      cliStatus: "ready",
+      runningJobs: scene === "models" ? 0 : 1,
+    },
+    cliHealth: {
+      status: "ready",
+      installed: true,
+      loggedIn: true,
+      checkedAt: "2026-12-26T05:40:00.000Z",
+      binaryHint: "codebuddy.js",
+      installCommand: "npm install -g @tencent-ai/codebuddy-code",
+      installFallbackCommand: "npm.cmd install -g @tencent-ai/codebuddy-code",
+      loginCommand: "codebuddy",
+    },
+    activeSessionId: DEMO_SESSION_ID,
+    scope: "session",
+    counts: { session: 2, all: 6 },
+    sessions: [
+      {
+        sessionId: DEMO_SESSION_ID,
+        label: "全栈工作台多模型并行开发",
+        jobCount: 2,
+        pinCount: 1,
+        messageCount: 3,
+      },
+    ],
+    settings,
+    jobs: [beJob, feJob],
+    selectedJob: feJob,
+    board,
+    boardAgentNames: ["frontend-dev", "backend-dev"],
+    modelCatalog: DEMO_MODEL_CATALOG,
+    credits: {
+      status: "available",
+      source: "local-ledger",
+      todayCredits: 32.5,
+      weekCredits: 418.6,
+      todayDate: "2026-12-26",
+      scannedFiles: 12,
+      parsedFiles: 1,
+      updatedAt: "2026-12-26T05:40:00.000Z",
+      autoRefreshMs: 600000,
+    },
+    update: {
+      currentVersion: version,
+      latestVersion: version,
+      status: "up_to_date",
+      checkedAtMs: Date.parse("2026-12-26T05:40:00.000Z"),
+      availableUpdate: null,
+    },
+  };
+}

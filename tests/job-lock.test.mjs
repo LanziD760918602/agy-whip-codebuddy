@@ -4,12 +4,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  CONTEXT_WINDOW_SCHEMA,
   DEFAULT_SETTINGS,
   PERMISSION_MODE_ENUM,
   PERMISSION_MODE_RANK,
   createJobStore,
   findDirectWriteConflict,
+  normalizeContextWindowSetting,
   sanitizeJob,
+  sanitizeSettings,
+  summarizeJob,
 } from "../src/job-store.mjs";
 
 function makeTempDir(t) {
@@ -170,4 +174,46 @@ test("job store keeps cbSessionId/worktreeRequested/permissionMode across reload
 
   const summary = store.summarizeJob ? store.summarizeJob(reloaded[0]) : reloaded[0];
   assert.equal(summary.permissionMode, "bypassPermissions");
+});
+
+test("contextWindow schema, normalization, settings persistence and job summary projection", (t) => {
+  assert.equal(DEFAULT_SETTINGS.contextWindow, "");
+
+  for (const ok of ["", "auto", "default", "max", "AUTO", "Max", "300k", "300K", "1m", "960000", "1.5m", "600k"]) {
+    assert.equal(CONTEXT_WINDOW_SCHEMA.safeParse(ok).success, true, `should accept ${ok}`);
+  }
+  for (const bad of ["0", "-1", "0k", "abc", "300kb", "1.5", "20k extra", "1".repeat(25), null, undefined, 300]) {
+    assert.equal(CONTEXT_WINDOW_SCHEMA.safeParse(bad).success, false, `should reject ${JSON.stringify(bad)}`);
+  }
+
+  assert.equal(normalizeContextWindowSetting("auto"), "");
+  assert.equal(normalizeContextWindowSetting(" DEFAULT "), "");
+  assert.equal(normalizeContextWindowSetting("Max"), "max");
+  assert.equal(normalizeContextWindowSetting("600K"), "600k");
+  assert.equal(normalizeContextWindowSetting(123), "");
+
+  assert.equal(sanitizeSettings({ contextWindow: "auto" }).contextWindow, "");
+  assert.equal(sanitizeSettings({ contextWindow: "default" }).contextWindow, "");
+  assert.equal(sanitizeSettings({ contextWindow: "MAX" }).contextWindow, "max");
+  assert.equal(sanitizeSettings({ contextWindow: "600K" }).contextWindow, "600k");
+  assert.equal(sanitizeSettings({ contextWindow: "bogus" }).contextWindow, "");
+  assert.equal(sanitizeSettings({}).contextWindow, "");
+
+  assert.equal(sanitizeJob({ jobId: "cb_ctx1", contextWindow: "Auto" }).contextWindow, "");
+  assert.equal(sanitizeJob({ jobId: "cb_ctx2", contextWindow: "1M" }).contextWindow, "1m");
+  assert.equal(sanitizeJob({ jobId: "cb_ctx3", contextWindow: "not-a-size" }).contextWindow, "");
+  assert.equal("contextWindow" in summarizeJob(sanitizeJob({ jobId: "cb_ctx4" })), false);
+  assert.equal(summarizeJob(sanitizeJob({ jobId: "cb_ctx5", contextWindow: "300k" })).contextWindow, "300k");
+
+  const dir = makeTempDir(t);
+  const store = createJobStore({ dataDir: dir, instanceId: "inst_ctx_persist" });
+  store.updateSettingsLocked((s) => { s.contextWindow = "600k"; });
+  assert.equal(store.loadSettingsStrict().contextWindow, "600k");
+  const reopened = createJobStore({ dataDir: dir, instanceId: "inst_ctx_persist2" });
+  assert.equal(reopened.loadSettingsStrict().contextWindow, "600k");
+
+  store.updateSettingsLocked((s) => { s.contextWindow = "auto"; });
+  assert.equal(reopened.loadSettingsStrict().contextWindow, "");
+  store.updateSettingsLocked((s) => { s.contextWindow = "totally-invalid!!"; });
+  assert.equal(reopened.loadSettingsStrict().contextWindow, "");
 });

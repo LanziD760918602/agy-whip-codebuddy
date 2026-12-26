@@ -363,3 +363,325 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   }
   assert.equal(relativeCwdRejected, true, "dispatch with relative cwd must be rejected");
 });
+
+test("model routing: include_models opt-in, alias normalization, and dispatch/whip guard", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-mr-data-"));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-mr-work-"));
+  const cbConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-mr-cfg-"));
+
+  const storageDir = path.join(cbConfigDir, "local_storage");
+  fs.mkdirSync(storageDir, { recursive: true });
+  fs.writeFileSync(path.join(storageDir, "entry_abcdef12.info"), JSON.stringify([{
+    schemaVersion: 1,
+    data: {
+      models: [{
+        id: "fake-official",
+        name: "Fake Official",
+        vendor: "fake",
+        credits: "x1.00 credits",
+        descriptionZh: "Fake official model used by MCP integration tests",
+      }],
+    },
+  }]), "utf8");
+  fs.writeFileSync(path.join(cbConfigDir, "models.json"), JSON.stringify([
+    { id: "fake-local", name: "Fake Local Model", maxInputTokens: 65536, reasoning: { defaultEffort: "low" }, apiKey: "never-leak" },
+  ]), "utf8");
+
+  let client;
+  t.after(async () => {
+    try { await client?.close(); } catch {}
+    await new Promise((r) => setTimeout(r, 300));
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 3 });
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 3 });
+    fs.rmSync(cbConfigDir, { recursive: true, force: true, maxRetries: 3 });
+  });
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(ROOT, "src", "server.mjs"), "--data-dir", dataDir],
+    env: {
+      ...process.env,
+      CODEBUDDY_BINARY_PATH: FAKE_CLI,
+      CODEBUDDY_CONFIG_DIR: cbConfigDir,
+      CODEBUDDY_OVERSEER_DISABLE_UPDATE_CHECK: "1",
+    },
+    stderr: "pipe",
+  });
+  client = new Client({ name: "model-routing-test", version: "1.0.0" });
+  await client.connect(transport);
+
+  const sid = "sess-model-routing";
+  const monDefault = await client.callTool({ name: "open_codebuddy_monitor", arguments: { session_id: sid } });
+  assert.equal(monDefault.isError, undefined);
+  const ms = monDefault.structuredContent.settings;
+  const expectedSummary = `CodeBuddy 监工面板已刷新 | 默认配置: ${ms.model || "跟随 CodeBuddy 默认模型"} (effort=${ms.reasoningEffort || "默认"}, 权限=${ms.permissionMode}, 上限=${ms.permissionCeiling}) | 本会话任务: ${monDefault.structuredContent.counts.session} / 全部: ${monDefault.structuredContent.counts.all} (施工中: ${monDefault.structuredContent.engine.runningJobs})`;
+  assert.equal(textOf(monDefault), expectedSummary);
+  assert.equal("models" in monDefault.structuredContent, false);
+
+  const monFalse = await client.callTool({ name: "open_codebuddy_monitor", arguments: { session_id: sid, include_models: false } });
+  assert.equal(textOf(monFalse), expectedSummary);
+  assert.equal("models" in monFalse.structuredContent, false);
+
+  const monModels = await client.callTool({ name: "open_codebuddy_monitor", arguments: { session_id: sid, include_models: true } });
+  assert.equal(monModels.isError, undefined);
+  assert.ok(textOf(monModels).startsWith(expectedSummary));
+  assert.match(textOf(monModels), /模型目录共 2 个/);
+  assert.match(textOf(monModels), /- fake-official \| Fake Official \| x1\.00 \|/);
+  assert.match(textOf(monModels), /- custom-local:fake-local \| Fake Local Model \[本地自定义\] \| ctx=65536, effort=low/);
+  assert.equal(monModels.structuredContent.models.length, 2);
+  assert.deepEqual(monModels.structuredContent.models.map((m) => m.id), ["fake-official", "custom-local:fake-local"]);
+  assert.ok(!textOf(monModels).includes("never-leak"));
+
+  // Invalid model rejected before creating any job or sidecar.
+  const beforeJobs = monDefault.structuredContent.counts.all;
+  const badDispatch = await client.callTool({
+    name: "codebuddy_dispatch",
+    arguments: { prompt: "must not run", session_id: sid, cwd: workDir, model: "totally-unknown-model-xyz-999", wait_seconds: 0 },
+  });
+  assert.equal(badDispatch.isError, true);
+  assert.match(textOf(badDispatch), /未找到模型 "totally-unknown-model-xyz-999"/);
+  assert.match(textOf(badDispatch), /open_codebuddy_monitor\(include_models=true\)/);
+  assert.ok(!textOf(badDispatch).includes("job_id:"));
+  const turnsDir = path.join(dataDir, "turns");
+  assert.ok(!fs.existsSync(turnsDir) || fs.readdirSync(turnsDir).length === 0);
+
+  // Alias normalization + permission downgrade note merged together.
+  await client.callTool({ name: "app_update_settings", arguments: { session_id: sid, permission_ceiling: "auto" } });
+  const aliasDispatch = await client.callTool({
+    name: "codebuddy_dispatch",
+    arguments: {
+      prompt: "alias dispatch", session_id: sid, cwd: workDir,
+      model: "fake official", permission_mode: "bypassPermissions", wait_seconds: 20,
+    },
+  });
+  assert.equal(aliasDispatch.isError, undefined, textOf(aliasDispatch));
+  assert.match(textOf(aliasDispatch), /status: completed/);
+  assert.match(textOf(aliasDispatch), /model: fake-official /);
+  assert.match(textOf(aliasDispatch), /已强制降级为 auto/);
+  assert.match(textOf(aliasDispatch), /已将模型 "fake official" 解析为 "fake-official"/);
+  const jobId = jobIdFrom(textOf(aliasDispatch));
+
+  const afterDispatch = await client.callTool({ name: "open_codebuddy_monitor", arguments: { session_id: sid } });
+  assert.equal(afterDispatch.structuredContent.counts.all, beforeJobs + 1);
+
+  // Whip with alias resolves custom-local model id.
+  const aliasWhip = await client.callTool({
+    name: "codebuddy_whip",
+    arguments: { job_id: jobId, session_id: sid, prompt: "switch model", model: "Fake Local Model", wait_seconds: 20 },
+  });
+  assert.equal(aliasWhip.isError, undefined, textOf(aliasWhip));
+  assert.match(textOf(aliasWhip), /status: completed/);
+  assert.match(textOf(aliasWhip), /whip_count: 1/);
+  assert.match(textOf(aliasWhip), /model: custom-local:fake-local /);
+  assert.match(textOf(aliasWhip), /已将模型 "Fake Local Model" 解析为 "custom-local:fake-local"/);
+
+  // Whip with unknown model is blocked before mutating job state.
+  const badWhip = await client.callTool({
+    name: "codebuddy_whip",
+    arguments: { job_id: jobId, session_id: sid, prompt: "must be blocked", model: "no-such-model-12345", wait_seconds: 0 },
+  });
+  assert.equal(badWhip.isError, true);
+  assert.match(textOf(badWhip), /未找到模型 "no-such-model-12345"/);
+
+  const statusAfterBadWhip = await client.callTool({
+    name: "codebuddy_status",
+    arguments: { job_id: jobId, session_id: sid },
+  });
+  assert.match(textOf(statusAfterBadWhip), /status: completed/);
+  assert.match(textOf(statusAfterBadWhip), /whip_count: 1/);
+  assert.match(textOf(statusAfterBadWhip), /model: custom-local:fake-local /);
+});
+
+test("effort & context adaptation: settings, monitor summary, dispatch/whip fallback and merged notes", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-ec-data-"));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-ec-work-"));
+  const cbConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-ec-cfg-"));
+
+  const storageDir = path.join(cbConfigDir, "local_storage");
+  fs.mkdirSync(storageDir, { recursive: true });
+  fs.writeFileSync(path.join(storageDir, "entry_abcdef99.info"), JSON.stringify([{
+    schemaVersion: 1,
+    data: {
+      models: [{
+        id: "fake-official",
+        name: "Fake Official",
+        vendor: "fake",
+        credits: "x1.00 credits",
+        maxInputTokens: 960000,
+        descriptionZh: "Official model with effort and context tiers",
+        apiKey: "official-secret-never-leak",
+        reasoning: { supportedEfforts: ["low", "high"], defaultEffort: "high", token: "nested-secret" },
+        contextWindow: { defaultLength: 300000, supportedLengths: [300000, 600000, 960000] },
+      }],
+    },
+  }]), "utf8");
+  fs.writeFileSync(path.join(cbConfigDir, "models.json"), JSON.stringify([
+    {
+      id: "fake-local", name: "Fake Local Model", maxInputTokens: 131072,
+      reasoning: { supportedEfforts: ["low", "max"], defaultEffort: "low" },
+      apiKey: "custom-secret-never-leak",
+    },
+  ]), "utf8");
+
+  let client;
+  t.after(async () => {
+    try { await client?.close(); } catch {}
+    await new Promise((r) => setTimeout(r, 300));
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 3 });
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 3 });
+    fs.rmSync(cbConfigDir, { recursive: true, force: true, maxRetries: 3 });
+  });
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(ROOT, "src", "server.mjs"), "--data-dir", dataDir],
+    env: {
+      ...process.env,
+      CODEBUDDY_BINARY_PATH: FAKE_CLI,
+      CODEBUDDY_CONFIG_DIR: cbConfigDir,
+      CODEBUDDY_OVERSEER_DISABLE_UPDATE_CHECK: "1",
+    },
+    stderr: "pipe",
+  });
+  client = new Client({ name: "effort-context-test", version: "1.0.0" });
+  await client.connect(transport);
+
+  const sid = "sess-effort-context";
+  const { tools } = await client.listTools();
+  for (const name of ["codebuddy_dispatch", "codebuddy_whip", "app_update_settings"]) {
+    const tool = tools.find((x) => x.name === name);
+    assert.ok(tool.inputSchema.properties.context_window, `${name} missing context_window param`);
+  }
+
+  // Default empty contextWindow leaves open_codebuddy_monitor summary byte-identical (no ctx=).
+  const monDefault = await client.callTool({ name: "open_codebuddy_monitor", arguments: { session_id: sid } });
+  assert.ok(!textOf(monDefault).includes("ctx="), textOf(monDefault));
+
+  // Refresh catalog to warm cache and verify whitelist extraction surfaced.
+  const modelsRef = await client.callTool({ name: "app_refresh_models", arguments: { session_id: sid } });
+  const officialMeta = modelsRef.structuredContent.modelCatalog.models.find((m) => m.id === "fake-official");
+  assert.deepEqual(officialMeta.supportedEfforts, ["low", "high"]);
+  assert.equal(officialMeta.defaultEffort, "high");
+  assert.equal(officialMeta.defaultContextLength, 300000);
+  assert.deepEqual(officialMeta.supportedContextLengths, [300000, 600000, 960000]);
+  assert.ok(!JSON.stringify(modelsRef.structuredContent.modelCatalog).includes("never-leak"));
+  assert.ok(!JSON.stringify(modelsRef.structuredContent.modelCatalog).includes("nested-secret"));
+
+  // app_update_settings normalizes context_window and monitor reflects non-empty ctx in parens.
+  const setCtx = await client.callTool({
+    name: "app_update_settings", arguments: { session_id: sid, context_window: "600K" },
+  });
+  assert.equal(setCtx.isError, undefined, textOf(setCtx));
+  assert.equal(setCtx.structuredContent.settings.contextWindow, "600k");
+  const monWithCtx = await client.callTool({ name: "open_codebuddy_monitor", arguments: { session_id: sid } });
+  assert.match(textOf(monWithCtx), /\(effort=默认, ctx=600k, 权限=/);
+
+  await client.callTool({ name: "app_update_settings", arguments: { session_id: sid, context_window: "auto" } });
+  const monAuto = await client.callTool({ name: "open_codebuddy_monitor", arguments: { session_id: sid } });
+  assert.ok(!textOf(monAuto).includes("ctx="), textOf(monAuto));
+
+  // Combined model alias + permission downgrade + effort fallback + context fallback all preserved in note.
+  const combo = await client.callTool({
+    name: "codebuddy_dispatch",
+    arguments: {
+      prompt: "combo fallback test", session_id: sid, cwd: workDir,
+      model: "fake official", permission_mode: "bypassPermissions",
+      reasoning_effort: "xhigh", context_window: "500k", wait_seconds: 20,
+    },
+  });
+  assert.equal(combo.isError, undefined, textOf(combo));
+  assert.match(textOf(combo), /status: completed/);
+  assert.match(textOf(combo), /model: fake-official \(reasoning_effort=\(默认\)\)/);
+  assert.ok(!textOf(combo).includes("context_window:"), textOf(combo));
+  assert.match(textOf(combo), /已强制降级为 auto/);
+  assert.match(textOf(combo), /已将模型 "fake official" 解析为 "fake-official"/);
+  assert.match(textOf(combo), /不支持思考强度 xhigh/);
+  assert.match(textOf(combo), /不支持上下文长度 500k/);
+  assert.match(textOf(combo), /300k\/600k\/960k/);
+  const comboJobId = jobIdFrom(textOf(combo));
+
+  const fsStore = (await import("../src/job-store.mjs")).createJobStore({ dataDir, instanceId: `inst_ec_${process.pid}` });
+  const comboJob = fsStore.loadJobsStrict().find((j) => j.jobId === comboJobId);
+  assert.equal(comboJob.model, "fake-official");
+  assert.equal(comboJob.reasoningEffort, "");
+  assert.equal(comboJob.contextWindow, "");
+
+  // Supported effort & context pass through to job, snapshot summary, dispatch event and reply text.
+  const okRes = await client.callTool({
+    name: "codebuddy_dispatch",
+    arguments: {
+      prompt: "supported effort ctx", session_id: sid, cwd: workDir,
+      model: "fake-official", reasoning_effort: "high", context_window: "600k", wait_seconds: 20,
+    },
+  });
+  assert.equal(okRes.isError, undefined, textOf(okRes));
+  assert.match(textOf(okRes), /model: fake-official \(reasoning_effort=high\)/);
+  assert.match(textOf(okRes), /context_window: 600k/);
+  assert.ok(!textOf(okRes).includes("不支持思考强度"));
+  const okJobId = jobIdFrom(textOf(okRes));
+
+  const snapOk = await client.callTool({
+    name: "app_get_snapshot", arguments: { session_id: sid, scope: "session" },
+  });
+  const summaryItem = snapOk.structuredContent.jobs.find((j) => j.jobId === okJobId);
+  assert.equal(summaryItem.contextWindow, "600k");
+  assert.equal(summaryItem.reasoningEffort, "high");
+
+  const jobsNow = fsStore.loadJobsStrict();
+  const okJob = jobsNow.find((j) => j.jobId === okJobId);
+  assert.equal(okJob.contextWindow, "600k");
+  assert.ok(okJob.events.some((e) => e.type === "dispatch" && e.text.includes("ctx=600k")));
+  const okSummary = fsStore.summarizeJob(comboJob);
+  assert.equal("contextWindow" in okSummary, false);
+
+  // Saved default contextWindow/reasoningEffort apply when omitted from dispatch args.
+  await client.callTool({
+    name: "app_update_settings",
+    arguments: { session_id: sid, model: "fake-official", reasoning_effort: "low", context_window: "300k" },
+  });
+  const savedDefaultRes = await client.callTool({
+    name: "codebuddy_dispatch",
+    arguments: { prompt: "use saved defaults", session_id: sid, cwd: workDir, wait_seconds: 20 },
+  });
+  assert.equal(savedDefaultRes.isError, undefined, textOf(savedDefaultRes));
+  assert.match(textOf(savedDefaultRes), /model: fake-official \(reasoning_effort=low\)/);
+  assert.match(textOf(savedDefaultRes), /context_window: 300k/);
+  const savedJobId = jobIdFrom(textOf(savedDefaultRes));
+  assert.equal(fsStore.loadJobsStrict().find((j) => j.jobId === savedJobId).contextWindow, "300k");
+
+  // Whip with model alias: model note merges with context fallback note (exceeding local maxInputTokens 131072),
+  // while supported xhigh->max effort on fake-local is preserved and turn input gets contextWindow.
+  const whipFallback = await client.callTool({
+    name: "codebuddy_whip",
+    arguments: {
+      job_id: savedJobId, session_id: sid, prompt: "switch to local and oversize ctx",
+      model: "Fake Local Model", reasoning_effort: "max", context_window: "300k", wait_seconds: 20,
+    },
+  });
+  assert.equal(whipFallback.isError, undefined, textOf(whipFallback));
+  assert.match(textOf(whipFallback), /status: completed/);
+  assert.match(textOf(whipFallback), /model: custom-local:fake-local \(reasoning_effort=max\)/);
+  assert.ok(!textOf(whipFallback).includes("context_window:"), textOf(whipFallback));
+  assert.match(textOf(whipFallback), /已将模型 "Fake Local Model" 解析为 "custom-local:fake-local"/);
+  assert.match(textOf(whipFallback), /超出上限/);
+  assert.equal(fsStore.loadJobsStrict().find((j) => j.jobId === savedJobId).contextWindow, "");
+
+  // Whip with "max" context budget passes through --context-window max.
+  const whipMax = await client.callTool({
+    name: "codebuddy_whip",
+    arguments: { job_id: savedJobId, session_id: sid, prompt: "max context", context_window: "MAX", wait_seconds: 20 },
+  });
+  assert.equal(whipMax.isError, undefined, textOf(whipMax));
+  assert.match(textOf(whipMax), /context_window: max/);
+  assert.equal(fsStore.loadJobsStrict().find((j) => j.jobId === savedJobId).contextWindow, "max");
+
+  // Invalid context_window rejected by schema before touching settings/jobs.
+  let invalidRejected = false;
+  try {
+    const badSet = await client.callTool({ name: "app_update_settings", arguments: { session_id: sid, context_window: "bogus-unit" } });
+    invalidRejected = Boolean(badSet.isError);
+  } catch {
+    invalidRejected = true;
+  }
+  assert.equal(invalidRejected, true);
+});

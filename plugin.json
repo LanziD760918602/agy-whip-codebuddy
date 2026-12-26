@@ -1,7 +1,7 @@
 {
   "name": "codebuddy-overseer",
   "displayName": "CodeBuddy 监工",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Run parallel CodeBuddy CLI jobs with optional Git worktrees, event-driven waits, and a conversation-scoped blackboard in the sidebar.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

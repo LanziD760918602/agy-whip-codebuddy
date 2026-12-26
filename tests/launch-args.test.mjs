@@ -249,3 +249,31 @@ test("resolveCodebuddyLaunchSpec Windows PATH fallback resolves .cmd sibling js,
   fs.writeFileSync(cbcBin, "#!/bin/sh\n", { mode: 0o755 });
   assert.equal(findCodebuddyInPath({ env: { PATH: posixBin }, platform: "linux" }), cbcBin);
 });
+
+test("contextWindow forwards --context-window and omits empty/auto/default/invalid values", () => {
+  const turn = { isWhip: false, permissionMode: "auto", dataDir: "/tmp/d", boardSessionId: "s1" };
+
+  for (const value of [undefined, "", "   ", "auto", "AUTO", "default", "Default", "0", "-5", "bad value", 0]) {
+    const args = buildCodebuddyTurnArgs({ ...baseJob, contextWindow: value }, turn, baseOpts);
+    assert.equal(args.includes("--context-window"), false, `must omit for ${JSON.stringify(value)}`);
+  }
+  // Explicit turn-level auto/default overrides a non-empty job default and omits the flag.
+  for (const override of ["auto", "default", ""]) {
+    const args = buildCodebuddyTurnArgs({ ...baseJob, contextWindow: "600k" }, { ...turn, contextWindow: override }, baseOpts);
+    assert.equal(args.includes("--context-window"), false, `turn override ${override} must omit --context-window`);
+  }
+
+  for (const [input, expected] of [
+    ["300k", "300k"], ["300K", "300k"], ["1m", "1m"], ["1M", "1m"], ["960000", "960000"], ["max", "max"], ["MAX", "max"],
+  ]) {
+    const fromJob = buildCodebuddyTurnArgs({ ...baseJob, contextWindow: input }, turn, baseOpts);
+    assert.equal(valueAfter(fromJob, "--context-window"), expected);
+    // Explicit turn value takes precedence over job contextWindow.
+    const fromTurn = buildCodebuddyTurnArgs({ ...baseJob, contextWindow: "200k" }, { ...turn, contextWindow: input }, baseOpts);
+    assert.equal(valueAfter(fromTurn, "--context-window"), expected);
+  }
+
+  // Nullish turn value falls back to job.contextWindow.
+  const fallbackJob = buildCodebuddyTurnArgs({ ...baseJob, contextWindow: "400k" }, { ...turn, contextWindow: null }, baseOpts);
+  assert.equal(valueAfter(fallbackJob, "--context-window"), "400k");
+});

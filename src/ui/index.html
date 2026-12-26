@@ -1198,13 +1198,13 @@
       font: 11px var(--mono);
     }
 
-    #effort-seg {
-      grid-template-columns: repeat(auto-fit, minmax(46px, 1fr));
+    #effort-seg, #context-window-seg {
+      grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
     }
     #permission-mode-seg, #permission-ceiling-seg {
       grid-template-columns: repeat(4, minmax(0, 1fr));
     }
-    #effort-seg button, #permission-mode-seg button, #permission-ceiling-seg button {
+    #effort-seg button, #context-window-seg button, #permission-mode-seg button, #permission-ceiling-seg button {
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -1400,6 +1400,16 @@
             <button type="button" data-effort="high" aria-pressed="false">high</button>
             <button type="button" data-effort="xhigh" aria-pressed="false">xhigh</button>
             <button type="button" data-effort="max" aria-pressed="false">max</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="field-label">
+            <span>上下文长度</span>
+            <span class="field-hint">--context-window · 点选即保存</span>
+          </div>
+          <div class="seg" id="context-window-seg" role="group" aria-label="上下文长度">
+            <button type="button" data-context-window="" aria-pressed="true" title="跟随 CodeBuddy CLI 默认上下文长度">默认</button>
           </div>
         </div>
 

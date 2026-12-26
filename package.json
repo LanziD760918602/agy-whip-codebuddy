@@ -1,6 +1,6 @@
 {
   "name": "codebuddy-overseer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Antigravity native overseer plugin for local CodeBuddy Code CLI (codebuddy -p) with sidebar monitor and blackboard.",
   "author": "LanziD",
   "license": "MIT",
@@ -19,7 +19,8 @@
   "scripts": {
     "build:ui": "node scripts/build-ui.mjs",
     "test": "node --test tests/*.test.mjs",
-    "deploy": "node scripts/sync-deploy.mjs"
+    "deploy": "node scripts/sync-deploy.mjs",
+    "preview:assets": "node docs/readme-preview/generate-previews.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

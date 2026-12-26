@@ -82,6 +82,7 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
     "codebuddy_trace", "codebuddy_abort", "codebuddy_worktree_cleanup",
     "board_read", "board_post", "board_pin", "board_clear",
     "app_get_snapshot", "app_update_settings", "app_refresh_models", "app_refresh_credits", "app_dismiss_update", "app_abort_job", "app_delete_job", "app_clear_history",
+    "app_recheck_cli",
   ]) {
     assert.ok(names.has(expected), `missing tool ${expected}`);
   }
@@ -103,6 +104,8 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   assert.deepEqual(refreshCreditsTool._meta?.ui?.visibility, ["app"]);
   const dismissUpdateTool = tools.find((tool) => tool.name === "app_dismiss_update");
   assert.deepEqual(dismissUpdateTool._meta?.ui?.visibility, ["app"]);
+  const recheckCliTool = tools.find((tool) => tool.name === "app_recheck_cli");
+  assert.deepEqual(recheckCliTool._meta?.ui?.visibility, ["app"]);
   assert.ok(dispatchTool.inputSchema.properties.max_turns && dispatchTool.inputSchema.properties.autocompact);
   const permEnum = dispatchTool.inputSchema.properties.permission_mode.enum || dispatchTool.inputSchema.properties.permission_mode.anyOf;
   assert.ok(JSON.stringify(permEnum).includes("bypassPermissions"));
@@ -238,6 +241,29 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   assert.ok(snap.structuredContent.modelCatalog && Array.isArray(snap.structuredContent.modelCatalog.models));
   assert.ok(snap.structuredContent.credits && typeof snap.structuredContent.credits.autoRefreshMs === "number");
 
+  // CLI health & app_recheck_cli contract checks.
+  const healthStatuses = ["checking", "ready", "not_installed", "not_logged_in", "error"];
+  assert.ok(snap.structuredContent.cliHealth && healthStatuses.includes(snap.structuredContent.cliHealth.status));
+  assert.equal(snap.structuredContent.engine.cliStatus, snap.structuredContent.cliHealth.status);
+
+  const recheck = await client.callTool({ name: "app_recheck_cli", arguments: { session_id: sid, scope: "session" } });
+  assert.equal(recheck.isError, undefined, textOf(recheck));
+  const rs = recheck.structuredContent;
+  assert.equal(rs.cliHealth?.status, "ready");
+  assert.equal(rs.cliHealth?.installed, true);
+  assert.equal(rs.cliHealth?.loggedIn, true);
+  assert.equal(rs.cliHealth?.installCommand, "npm install -g @tencent-ai/codebuddy-code");
+  assert.equal(rs.cliHealth?.installFallbackCommand, "npm.cmd install -g @tencent-ai/codebuddy-code");
+  assert.equal(rs.cliHealth?.loginCommand, "codebuddy");
+  assert.ok(rs.cliHealth.binaryHint && !/[\\/]/.test(rs.cliHealth.binaryHint));
+  assert.ok(!JSON.stringify(rs.cliHealth).includes(cbConfigDir));
+  assert.equal(rs.engine.cliStatus, "ready");
+  assert.equal(rs.engine.state, "idle");
+
+  // Second read hits in-memory monitor HTML cache and stays valid.
+  const resource2 = await client.readResource({ uri: "ui://codebuddy-overseer/monitor.html" });
+  assert.equal(resource2.contents[0].text, resource.contents[0].text);
+
   // Credits refresh: append a new local credit entry and invoke app_refresh_credits
   fs.appendFileSync(
     ledgerFile,
@@ -268,6 +294,26 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   });
   assert.match(textOf(statusWithFiles), /changed_files \(2\):/);
   assert.match(textOf(statusWithFiles), /\?\? 新建未跟踪\] src\/brand-new\.ts/);
+  assert.ok(!textOf(statusWithFiles).includes("npm install -g @tencent-ai/codebuddy-code"));
+
+  // Failed jobs with CLI-missing or auth errors append terminal hints only in those error cases.
+  fsStore.updateJobs((jobs) => {
+    const base = jobs.find((j) => j.jobId === jobId);
+    jobs.unshift(
+      { ...base, jobId: "cb_fail_auth_0001", status: "failed", error: "Authentication required: Please login", lastResponse: "", changedFiles: [], diffStat: "" },
+      { ...base, jobId: "cb_fail_enoent_0001", status: "failed", error: "spawn codebuddy ENOENT", lastResponse: "", changedFiles: [], diffStat: "" },
+      { ...base, jobId: "cb_fail_other_001", status: "failed", error: "普通业务报错", lastResponse: "", changedFiles: [], diffStat: "" },
+    );
+    return [];
+  });
+  const authStatus = textOf(await client.callTool({ name: "codebuddy_status", arguments: { job_id: "cb_fail_auth_0001", session_id: sid } }));
+  assert.match(authStatus, /终端运行 `codebuddy` 完成登录/);
+  assert.ok(!authStatus.includes("npm install -g"));
+  const enoentStatus = textOf(await client.callTool({ name: "codebuddy_status", arguments: { job_id: "cb_fail_enoent_0001", session_id: sid } }));
+  assert.ok(enoentStatus.includes("npm install -g @tencent-ai/codebuddy-code"));
+  const otherFailStatus = textOf(await client.callTool({ name: "codebuddy_status", arguments: { job_id: "cb_fail_other_001", session_id: sid } }));
+  assert.ok(!otherFailStatus.includes("npm install -g"));
+  assert.ok(!otherFailStatus.includes("完成登录"));
 
   // 6. Board roundtrip
   await client.callTool({

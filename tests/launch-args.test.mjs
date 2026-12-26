@@ -7,6 +7,7 @@ import {
   BOARD_TOOL_NAMES,
   buildBoardMcpConfig,
   buildCodebuddyTurnArgs,
+  findCodebuddyInPath,
   resolveCodebuddyLaunchSpec,
 } from "../src/codebuddy-launch.mjs";
 
@@ -164,4 +165,87 @@ test("resolveCodebuddyLaunchSpec handles CODEBUDDY_BINARY_PATH and Windows npm d
 
   const posixSpec = resolveCodebuddyLaunchSpec({ env: {}, platform: "linux" });
   assert.equal(posixSpec.command, "codebuddy");
+});
+
+test("resolveCodebuddyLaunchSpec Windows PATH fallback resolves .cmd sibling js, cmd.exe shim, and .exe", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cb-launch-path-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const appData = path.join(tmp, "empty-roaming");
+  const dir1 = path.join(tmp, "dir1");
+  const dir2 = path.join(tmp, "dir2");
+  fs.mkdirSync(appData, { recursive: true });
+  fs.mkdirSync(dir1, { recursive: true });
+  fs.mkdirSync(dir2, { recursive: true });
+
+  // Empty PATH and no APPDATA default -> throws.
+  assert.throws(() => resolveCodebuddyLaunchSpec({
+    env: { APPDATA: appData, PATH: dir1 },
+    platform: "win32",
+  }), /未找到 CodeBuddy Code CLI/);
+  assert.equal(findCodebuddyInPath({ env: { PATH: dir1 }, platform: "win32" }), null);
+
+  // 1) .exe fallback when no .cmd present.
+  const exePath = path.join(dir2, "codebuddy.exe");
+  fs.writeFileSync(exePath, "", "utf8");
+  assert.equal(findCodebuddyInPath({ env: { PATH: `${dir1}${path.delimiter}${dir2}` }, platform: "win32" }), exePath);
+  const exeSpec = resolveCodebuddyLaunchSpec({
+    env: { APPDATA: appData, PATH: `${dir1}${path.delimiter}${dir2}` },
+    platform: "win32",
+  });
+  assert.equal(exeSpec.command, exePath);
+  assert.deepEqual(exeSpec.prefixArgs, []);
+
+  // 2) codebuddy.cmd takes precedence over codebuddy.exe, without sibling js -> cmd.exe shim.
+  const cmdPath = path.join(dir1, "codebuddy.cmd");
+  fs.writeFileSync(cmdPath, "@echo off\r\n", "utf8");
+  const cmdSpec = resolveCodebuddyLaunchSpec({
+    env: { APPDATA: appData, PATH: `${dir1}${path.delimiter}${dir2}` },
+    platform: "win32",
+  });
+  assert.equal(cmdSpec.command, "cmd.exe");
+  assert.deepEqual(cmdSpec.prefixArgs, ["/d", "/s", "/c", cmdPath]);
+  assert.equal(cmdSpec.label, cmdPath);
+
+  // 3) With sibling node_modules/@tencent-ai/codebuddy-code/dist/codebuddy.js -> run directly with node (bypasses ExecutionPolicy).
+  const siblingJs = path.join(dir1, "node_modules", "@tencent-ai", "codebuddy-code", "dist", "codebuddy.js");
+  fs.mkdirSync(path.dirname(siblingJs), { recursive: true });
+  fs.writeFileSync(siblingJs, "// sibling cli\n", "utf8");
+  const wrapSpec = resolveCodebuddyLaunchSpec({
+    env: { APPDATA: appData, PATH: `${dir1}${path.delimiter}${dir2}` },
+    platform: "win32",
+  });
+  assert.equal(wrapSpec.command, process.execPath);
+  assert.deepEqual(wrapSpec.prefixArgs, [siblingJs]);
+
+  // 4) cbc.cmd / cbc.exe fallback when codebuddy.* absent.
+  const cbcDir = path.join(tmp, "cbc-only");
+  fs.mkdirSync(cbcDir, { recursive: true });
+  const cbcExe = path.join(cbcDir, "cbc.exe");
+  fs.writeFileSync(cbcExe, "", "utf8");
+  assert.equal(findCodebuddyInPath({ env: { PATH: cbcDir }, platform: "win32" }), cbcExe);
+  const cbcCmd = path.join(cbcDir, "cbc.cmd");
+  fs.writeFileSync(cbcCmd, "@echo off\r\n", "utf8");
+  assert.equal(findCodebuddyInPath({ env: { PATH: cbcDir }, platform: "win32" }), cbcCmd);
+
+  // 5) Priority preserved: APPDATA default npm js beats PATH, override beats both.
+  const npmJs = path.join(appData, "npm", "node_modules", "@tencent-ai", "codebuddy-code", "dist", "codebuddy.js");
+  fs.mkdirSync(path.dirname(npmJs), { recursive: true });
+  fs.writeFileSync(npmJs, "// default\n", "utf8");
+  const defSpec = resolveCodebuddyLaunchSpec({ env: { APPDATA: appData, PATH: dir1 }, platform: "win32" });
+  assert.deepEqual(defSpec.prefixArgs, [npmJs]);
+
+  const overrideSpec = resolveCodebuddyLaunchSpec({
+    env: { APPDATA: appData, PATH: dir1, CODEBUDDY_BINARY_PATH: exePath },
+    platform: "win32",
+  });
+  assert.equal(overrideSpec.command, exePath);
+
+  // 6) Non-Windows findCodebuddyInPath finds codebuddy / cbc on PATH.
+  const posixBin = path.join(tmp, "posix-bin");
+  fs.mkdirSync(posixBin, { recursive: true });
+  assert.equal(findCodebuddyInPath({ env: { PATH: posixBin }, platform: "linux" }), null);
+  const cbcBin = path.join(posixBin, "cbc");
+  fs.writeFileSync(cbcBin, "#!/bin/sh\n", { mode: 0o755 });
+  assert.equal(findCodebuddyInPath({ env: { PATH: posixBin }, platform: "linux" }), cbcBin);
 });

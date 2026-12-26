@@ -24,6 +24,28 @@ export function normalizePermissionMode(value, fallback = "auto") {
   return mode;
 }
 
+export function findCodebuddyInPath({ env = process.env, platform = process.platform } = {}) {
+  const rawPath = env.PATH || env.Path || "";
+  const dirs = String(rawPath).split(path.delimiter).map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean);
+  const isWin = platform === "win32";
+  const names = isWin ? ["codebuddy.cmd", "codebuddy.exe", "cbc.cmd", "cbc.exe"] : ["codebuddy", "cbc"];
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      if (!isRegularFile(candidate)) continue;
+      if (!isWin) {
+        try {
+          fs.accessSync(candidate, fs.constants.X_OK);
+        } catch {
+          continue;
+        }
+      }
+      return candidate;
+    }
+  }
+  return null;
+}
+
 export function resolveCodebuddyLaunchSpec({
   env = process.env,
   platform = process.platform,
@@ -48,6 +70,16 @@ export function resolveCodebuddyLaunchSpec({
     const appData = env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
     const defaultJs = path.join(appData, "npm", "node_modules", "@tencent-ai", "codebuddy-code", "dist", "codebuddy.js");
     if (isRegularFile(defaultJs)) return wrapJs(defaultJs);
+
+    const found = findCodebuddyInPath({ env, platform });
+    if (found) {
+      if (/\.cmd$/i.test(found)) {
+        const siblingJs = path.join(path.dirname(found), "node_modules", "@tencent-ai", "codebuddy-code", "dist", "codebuddy.js");
+        if (isRegularFile(siblingJs)) return wrapJs(siblingJs);
+        return { command: "cmd.exe", prefixArgs: ["/d", "/s", "/c", found], label: found };
+      }
+      return { command: found, prefixArgs: [], label: found };
+    }
   }
   if (platform !== "win32") {
     return { command: "codebuddy", prefixArgs: [], label: "codebuddy" };

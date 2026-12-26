@@ -1,5 +1,4 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { z } from "zod";
+import { App, applyDocumentTheme, applyHostStyleVariables } from "./mcp-app-client.ts";
 import { DIFF_TRUNCATION_PREFIX, fileStatusClass, LIVE_DIFF_HEADER, renderDiff } from "./diff.ts";
 import { escapeHtml } from "./html.ts";
 import { setRichText } from "./markdown.ts";
@@ -176,9 +175,22 @@ interface UpdateView {
   availableUpdate: { version: string; releaseUrl: string } | null;
 }
 
+interface CliHealth {
+  status: "checking" | "ready" | "not_installed" | "not_logged_in" | "error";
+  installed: boolean;
+  loggedIn: boolean;
+  checkedAt?: string;
+  binaryHint?: string;
+  installCommand: string;
+  installFallbackCommand: string;
+  loginCommand: string;
+  reason?: string;
+}
+
 interface Snapshot {
   version?: string;
-  engine: { state: string; runningJobs: number; lastError?: string };
+  engine: { state: string; cliStatus?: CliHealth["status"]; runningJobs: number; lastError?: string };
+  cliHealth?: CliHealth;
   activeSessionId?: string;
   scope?: "session" | "all";
   counts?: { session: number; all: number };
@@ -278,7 +290,16 @@ const el = {
   engineError: document.getElementById("engine-error")!,
   btnRefresh: document.getElementById("btn-refresh") as HTMLButtonElement,
   creditsStrip: document.getElementById("credits-strip") as HTMLButtonElement,
-  creditsText: document.getElementById("credits-text")!,
+  creditsMain: document.getElementById("credits-main")!,
+  creditsToday: document.getElementById("credits-today")!,
+  creditsWeek: document.getElementById("credits-week")!,
+  creditsMessage: document.getElementById("credits-message")!,
+  cliOnboardingCard: document.getElementById("cli-onboarding-card")!,
+  cliOnbInstall: document.getElementById("cli-onb-install")!,
+  cliOnbLogin: document.getElementById("cli-onb-login")!,
+  cliOnbError: document.getElementById("cli-onb-error")!,
+  cliOnbReason: document.getElementById("cli-onb-reason")!,
+  cliOnbToast: document.getElementById("cli-onb-toast")!,
   versionText: document.getElementById("version-text")!,
   btnUpdateOpen: document.getElementById("btn-update-open") as HTMLButtonElement,
   btnUpdateDismiss: document.getElementById("btn-update-dismiss") as HTMLButtonElement,
@@ -376,9 +397,10 @@ function fmtDuration(startIso: string, endIso?: string): string {
   return `${Math.floor(sec / 3600)}h${Math.floor((sec % 3600) / 60)}m`;
 }
 
+const CREDITS_NUMBER_FORMAT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 function fmtCredits(value: number): string {
   if (!Number.isFinite(value)) return "0";
-  return Number.isInteger(value) ? String(value) : value.toFixed(2).replace(/0$/, "");
+  return CREDITS_NUMBER_FORMAT.format(value);
 }
 
 function fmtTokens(value: number): string {
@@ -894,26 +916,93 @@ function renderUpdate(snap: Snapshot | null) {
 }
 
 function renderCredits(snap: Snapshot | null) {
+  const showMessage = (text: string, title: string) => {
+    el.creditsMain.hidden = true;
+    el.creditsMessage.hidden = false;
+    el.creditsMessage.textContent = text;
+    el.creditsStrip.title = title;
+  };
   if (snap && !snap.credits) {
-    el.creditsText.textContent = "插件后端待重载";
-    el.creditsStrip.title = "后台 MCP 进程仍为旧版本，请在插件管理关闭再开启 agy-whip-codebuddy 或重载 Antigravity 窗口以启用积分统计";
+    showMessage(
+      "插件后端待重载",
+      "后台 MCP 进程仍为旧版本，请在插件管理关闭再开启 agy-whip-codebuddy 或重载 Antigravity 窗口以启用积分统计",
+    );
     return;
   }
   const c = snap?.credits;
   if (!c || c.status === "loading") {
-    el.creditsText.textContent = "积分统计中…";
-    el.creditsStrip.title = "正在读取本地 CodeBuddy CLI 积分消耗账本…";
+    showMessage("积分统计中…", "正在读取本地 CodeBuddy CLI 积分消耗账本…");
     return;
   }
   const updated = c.updatedAt ? fmtTime(c.updatedAt) : "";
   if (c.status === "unavailable") {
-    el.creditsText.textContent = "本地积分账本暂不可用";
-    el.creditsStrip.title = `${c.error || "无法读取本地积分账本"}\n点击重试`;
+    showMessage("本地积分账本暂不可用", `${c.error || "无法读取本地积分账本"}\n点击重试`);
     return;
   }
-  el.creditsText.textContent = `今日 ${fmtCredits(c.todayCredits)} · 7日 ${fmtCredits(c.weekCredits)} 积分`;
+  el.creditsMessage.hidden = true;
+  el.creditsMain.hidden = false;
+  el.creditsToday.textContent = fmtCredits(c.todayCredits);
+  el.creditsWeek.textContent = fmtCredits(c.weekCredits);
   const mins = Math.round((c.autoRefreshMs ?? 600_000) / 60_000);
   el.creditsStrip.title = `本地 CodeBuddy CLI 积分消耗账本（含本插件与终端会话，精确去重）\n自动刷新间隔：${mins} 分钟 · 点击立即刷新${updated ? `\n上次刷新：${updated}` : ""}`;
+}
+
+function renderEngineStatus(snap: Snapshot) {
+  el.engineDot.className = "dot";
+  if (snap.engine.runningJobs > 0) {
+    el.engineDot.classList.add("busy");
+    el.engineText.textContent = `施工中 · ${snap.engine.runningJobs}`;
+  } else {
+    const cliStatus = snap.cliHealth?.status ?? snap.engine.cliStatus ??
+      (snap.engine.state === "starting" ? "checking" : snap.engine.state === "error" ? "error" : "ready");
+    switch (cliStatus) {
+      case "checking":
+        el.engineDot.classList.add("busy");
+        el.engineText.textContent = "CLI 检测中";
+        break;
+      case "not_installed":
+        el.engineDot.classList.add("error");
+        el.engineText.textContent = "CLI 未安装";
+        break;
+      case "not_logged_in":
+        el.engineDot.classList.add("warn");
+        el.engineText.textContent = "CLI 未登录";
+        break;
+      case "error":
+        el.engineDot.classList.add("error");
+        el.engineText.textContent = "CLI 异常";
+        break;
+      default:
+        el.engineText.textContent = "待命";
+        break;
+    }
+  }
+
+  const healthStatus = snap.cliHealth?.status ?? snap.engine.cliStatus;
+  const showStatus = healthStatus === "not_installed" || healthStatus === "not_logged_in" || healthStatus === "error"
+    ? healthStatus
+    : null;
+  el.cliOnboardingCard.hidden = !showStatus;
+  el.cliOnboardingCard.classList.toggle("tone-error", showStatus === "not_installed" || showStatus === "error");
+  el.cliOnbInstall.hidden = showStatus !== "not_installed";
+  el.cliOnbLogin.hidden = showStatus !== "not_logged_in";
+  el.cliOnbError.hidden = showStatus !== "error";
+  if (!showStatus) {
+    el.cliOnbToast.textContent = "";
+    return;
+  }
+
+  const commands: Record<string, string> = {
+    install: snap.cliHealth?.installCommand || "npm install -g @tencent-ai/codebuddy-code",
+    fallback: snap.cliHealth?.installFallbackCommand || "npm.cmd install -g @tencent-ai/codebuddy-code",
+    login: snap.cliHealth?.loginCommand || "codebuddy",
+  };
+  el.cliOnboardingCard.querySelectorAll<HTMLElement>("code[data-cmd]").forEach((node) => {
+    node.textContent = commands[node.dataset.cmd ?? ""] || "";
+  });
+  if (showStatus === "error") {
+    el.cliOnbReason.textContent = snap.cliHealth?.reason || snap.engine.lastError || "无法确认 CodeBuddy CLI 的可用状态，请点击重新检测重试。";
+  }
 }
 
 function workspaceBadge(workspace?: JobWorkspace) {
@@ -968,19 +1057,7 @@ function renderSnapshot(snap: Snapshot) {
   renderSessionPicker();
   renderBoard(snap);
 
-  el.engineDot.className = "dot";
-  if (snap.engine.runningJobs > 0) {
-    el.engineDot.classList.add("busy");
-    el.engineText.textContent = `施工中 · ${snap.engine.runningJobs}`;
-  } else if (snap.engine.state === "starting") {
-    el.engineDot.classList.add("busy");
-    el.engineText.textContent = "刷新中";
-  } else if (snap.engine.state === "error") {
-    el.engineDot.classList.add("error");
-    el.engineText.textContent = "异常";
-  } else {
-    el.engineText.textContent = "待命";
-  }
+  renderEngineStatus(snap);
 
   if (snap.engine.lastError) {
     el.engineError.style.display = "block";
@@ -1130,13 +1207,10 @@ function renderSnapshot(snap: Snapshot) {
         const uri = pill.dataset.uri;
         if (!uri) return;
         try {
-          const res = await app.request(
-            {
-              method: "com.google.antigravity/toggle-aux-pane",
-              params: { tabType: "fileView", uri },
-            },
-            z.object({ isError: z.boolean().optional() }).passthrough()
-          );
+          const res = await app.request({
+            method: "com.google.antigravity/toggle-aux-pane",
+            params: { tabType: "fileView", uri },
+          });
           if (res?.isError) {
             showToast(el.whipToast, "当前视图不支持直接打开文件标签页", true);
           }
@@ -1946,22 +2020,115 @@ app.onhostcontextchanged = (ctx) => {
   applyHostTheme(ctx);
 };
 
+async function copyOnboardingCommand(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    let copied = false;
+    try {
+      ta.focus();
+      ta.select();
+      copied = document.execCommand("copy");
+    } catch {
+      copied = false;
+    } finally {
+      ta.remove();
+    }
+    return copied;
+  }
+}
+
+el.cliOnboardingCard.addEventListener("click", async (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button");
+  if (!button || button.disabled) return;
+
+  const copyRole = button.dataset.copy;
+  if (copyRole) {
+    const code = el.cliOnboardingCard.querySelector<HTMLElement>(`code[data-cmd="${copyRole}"]`);
+    const text = code?.textContent?.trim();
+    if (!text) return;
+    if (await copyOnboardingCommand(text)) {
+      showToast(el.cliOnbToast, `已复制：${text}`);
+      const original = button.textContent || "复制";
+      button.textContent = "已复制";
+      window.setTimeout(() => {
+        if (button.textContent === "已复制") button.textContent = original;
+      }, 1800);
+    } else {
+      showToast(el.cliOnbToast, "复制失败，请手动选中命令复制", true);
+    }
+    return;
+  }
+
+  if (button.hasAttribute("data-recheck")) {
+    const original = button.textContent || "重新检测";
+    button.disabled = true;
+    button.textContent = "检测中…";
+    el.engineDot.className = "dot busy";
+    el.engineText.textContent = "CLI 检测中";
+    showToast(el.cliOnbToast, "");
+    try {
+      const res = await mutateSnapshot("app_recheck_cli", {
+        ...scopeArgs(),
+        ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
+      });
+      if (!res) return;
+      if (res.isError) {
+        showToast(el.cliOnbToast, res.content?.[0]?.text || "重新检测失败，请稍后重试", true);
+      } else {
+        showToast(el.cliOnbToast, "已完成检测");
+      }
+      if (currentSnapshot) renderEngineStatus(currentSnapshot);
+    } catch (error) {
+      const raw = String(error);
+      const staleServer = /app_recheck_cli.*not found|not found.*app_recheck_cli|unknown tool/i.test(raw);
+      showToast(
+        el.cliOnbToast,
+        staleServer
+          ? "后端 MCP 服务尚未重载，暂不支持重新检测。请在插件管理关闭再开启 agy-whip-codebuddy 或重载窗口后再试。"
+          : `重新检测失败：${raw}`,
+        true,
+      );
+      if (currentSnapshot) renderEngineStatus(currentSnapshot);
+    } finally {
+      button.disabled = false;
+      button.textContent = original;
+    }
+  }
+});
+
 async function init() {
   renderUpdate(null);
   renderCredits(null);
-  await app.connect();
-  applyHostTheme(app.getHostContext());
-  const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
-  canSendMessage = Boolean(caps && (caps.message || caps.sendMessage));
   updateActiveTab();
   renderSessionPicker();
-  renderBoard(currentSnapshot);
   updateScopeUi();
   syncSettingsUi();
   syncMarkdownUi();
   updateClearHistoryButton();
+  renderBoard(currentSnapshot);
+  try {
+    await app.connect();
+  } catch (error) {
+    el.engineDot.className = "dot error";
+    el.engineText.textContent = "连接失败";
+    el.engineError.style.display = "block";
+    el.engineError.textContent = `连接宿主失败：${error instanceof Error ? error.message : String(error)}`;
+    return;
+  }
+  applyHostTheme(app.getHostContext());
+  const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
+  canSendMessage = Boolean(caps && (caps.message || caps.sendMessage));
   initialized = true;
-  await fetchSnapshot(false);
+  void fetchSnapshot(false);
 }
 
 void init();

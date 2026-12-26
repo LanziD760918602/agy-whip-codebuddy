@@ -100,40 +100,40 @@ export async function parseJsonlCredits(filePath, fallbackMs = Date.now()) {
   return { total: roundCredit(total), byDay };
 }
 
-function listRecentProjectJsonls(projectsDir, cutoffMs) {
-  const out = [];
+async function statRecentJsonl(filePath, cutoffMs) {
+  try {
+    const st = await fs.promises.stat(filePath);
+    if (st.mtimeMs >= cutoffMs) return { filePath, mtimeMs: st.mtimeMs, size: st.size };
+  } catch {}
+  return null;
+}
+
+async function listRecentProjectJsonls(projectsDir, cutoffMs) {
   let dirs;
   try {
-    dirs = fs.readdirSync(projectsDir, { withFileTypes: true });
+    dirs = await fs.promises.readdir(projectsDir, { withFileTypes: true });
   } catch {
-    return out;
+    return [];
   }
-  for (const entry of dirs) {
+  const batches = await Promise.all(dirs.map(async (entry) => {
     const full = path.join(projectsDir, entry.name);
     if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-      try {
-        const st = fs.statSync(full);
-        if (st.mtimeMs >= cutoffMs) out.push({ filePath: full, mtimeMs: st.mtimeMs, size: st.size });
-      } catch {}
-      continue;
+      const item = await statRecentJsonl(full, cutoffMs);
+      return item ? [item] : [];
     }
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory()) return [];
     let subEntries;
     try {
-      subEntries = fs.readdirSync(full, { withFileTypes: true });
+      subEntries = await fs.promises.readdir(full, { withFileTypes: true });
     } catch {
-      continue;
+      return [];
     }
-    for (const sub of subEntries) {
-      if (!sub.isFile() || !sub.name.endsWith(".jsonl")) continue;
-      const subPath = path.join(full, sub.name);
-      try {
-        const st = fs.statSync(subPath);
-        if (st.mtimeMs >= cutoffMs) out.push({ filePath: subPath, mtimeMs: st.mtimeMs, size: st.size });
-      } catch {}
-    }
-  }
-  return out;
+    const items = await Promise.all(subEntries.map((sub) => (
+      sub.isFile() && sub.name.endsWith(".jsonl") ? statRecentJsonl(path.join(full, sub.name), cutoffMs) : null
+    )));
+    return items.filter(Boolean);
+  }));
+  return batches.flat();
 }
 
 function readDiskCache(cacheFile) {
@@ -193,7 +193,9 @@ export async function readSessionCredits(cbSessionId, { configDir = defaultConfi
 async function computeCreditsSummary({ dataDir, configDir = defaultConfigDir(), nowMs = Date.now() }) {
   const updatedAt = new Date(nowMs).toISOString();
   const projectsDir = path.join(configDir, "projects");
-  if (!fs.existsSync(projectsDir)) {
+  try {
+    await fs.promises.access(projectsDir);
+  } catch {
     return {
       status: "unavailable",
       source: "local-ledger",
@@ -211,7 +213,7 @@ async function computeCreditsSummary({ dataDir, configDir = defaultConfigDir(), 
   const cacheFile = dataDir ? path.join(dataDir, "credits-cache.json") : null;
   const diskFiles = readDiskCache(cacheFile);
   const cutoffMs = nowMs - (WINDOW_DAYS + 1) * 86_400_000;
-  const recentFiles = listRecentProjectJsonls(projectsDir, cutoffMs);
+  const recentFiles = await listRecentProjectJsonls(projectsDir, cutoffMs);
 
   const nextCache = Object.create(null);
   let parsedFiles = 0;

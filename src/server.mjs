@@ -19,6 +19,7 @@ import {
 } from "./job-store.mjs";
 import { collectGitInfo, worktreeGit } from "./git-workspace.mjs";
 import { loadCodebuddyModelCatalog, getCachedModelCatalog } from "./codebuddy-models.mjs";
+import { getCachedCodebuddyHealth, loadCodebuddyHealth } from "./codebuddy-health.mjs";
 import { getCachedCredits, isCreditsStale, loadCodebuddyCredits } from "./codebuddy-credits.mjs";
 import { createUpdateChecker, parseGithubRepoSlug } from "./update-check.mjs";
 import { formatJobWorkspace } from "./workspace.mjs";
@@ -176,9 +177,14 @@ function abortJob(jobId, sessionId, reason, expectedWhipCount) {
   return result;
 }
 
-function engineSnapshot(jobs) {
+function engineSnapshot(jobs, cliHealth = currentCliHealth()) {
+  const cliStatus = cliHealth?.status || "checking";
+  const state =
+    cliStatus === "ready" ? "idle" :
+      cliStatus === "checking" ? "starting" : "error";
   return {
-    state: "idle",
+    state,
+    cliStatus,
     runningJobs: jobs.filter((job) => job.status === "running").length,
     lastError: undefined,
   };
@@ -217,8 +223,10 @@ function buildCompactSnapshot(selectedJobId, sessionId) {
   const sessionJobs = sessionId ? jobs.filter((job) => job.sessionId === sessionId) : [];
   const target = sessionJobs.find((job) => job.jobId === selectedJobId) ?? sessionJobs[0];
   const board = sessionId ? readBoard(DATA_DIR, sessionId) : null;
+  const health = currentCliHealth();
   return {
-    engine: engineSnapshot(jobs),
+    engine: engineSnapshot(jobs, health),
+    cliHealth: health,
     activeSessionId: sessionId,
     scope: "session",
     counts: {
@@ -264,7 +272,7 @@ function buildSessionDirectory(allJobs) {
 }
 
 async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
-  { includePrompts = false, includeResponses = false, allJobs = reconcileIfNeeded() } = {}) {
+  { includePrompts = false, includeResponses = false, allJobs = reconcileIfNeeded(), cliHealth } = {}) {
   const sessionJobs = sessionId ? allJobs.filter((job) => job.sessionId === sessionId) : [];
   const effectiveScope = scope === "session" ? "session" : "all";
   const scopedJobs = effectiveScope === "session" ? sessionJobs : allJobs;
@@ -299,9 +307,11 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
   }
 
   const settings = store.refreshSettings();
+  const health = cliHealth || currentCliHealth();
   return {
     version: VERSION,
-    engine: engineSnapshot(allJobs),
+    engine: engineSnapshot(allJobs, health),
+    cliHealth: health,
     activeSessionId: sessionId,
     scope: effectiveScope,
     counts: {
@@ -335,8 +345,16 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
 
 function currentModelCatalog() {
   const catalog = getCachedModelCatalog();
-  if (catalog.source === "loading") void loadCodebuddyModelCatalog().catch(() => {});
+  if (catalog.source === "loading" && getCachedCodebuddyHealth().installed) {
+    void loadCodebuddyModelCatalog().catch(() => {});
+  }
   return catalog;
+}
+
+function currentCliHealth() {
+  const health = getCachedCodebuddyHealth();
+  if (health.status === "checking") void loadCodebuddyHealth().catch(() => {});
+  return health;
 }
 
 function currentCredits() {
@@ -347,13 +365,21 @@ function currentCredits() {
   return credits;
 }
 
+let monitorHtmlCache = null;
 function readMonitorHtml() {
   const custom = process.env.CODEBUDDY_OVERSEER_UI_HTML;
   const htmlPath = custom || path.join(PLUGIN_ROOT, "dist", "monitor.html");
-  if (!fs.existsSync(htmlPath)) {
+  try {
+    const st = fs.statSync(htmlPath, { throwIfNoEntry: false });
+    if (!st?.isFile()) throw new Error("monitor html missing");
+    const key = `${htmlPath}:${st.mtimeMs}:${st.size}`;
+    if (monitorHtmlCache?.key === key) return monitorHtmlCache.html;
+    const html = fs.readFileSync(htmlPath, "utf8");
+    monitorHtmlCache = { key, html };
+    return html;
+  } catch {
     return "<!doctype html><html><body><h3>Monitor UI not built yet. Run npm run build:ui</h3></body></html>";
   }
-  return fs.readFileSync(htmlPath, "utf8");
 }
 
 function quoteWaitArg(value) {
@@ -393,7 +419,13 @@ function formatJobReplyForModel(job, extraNote = "") {
     if (job.diffStat) lines.push(`\ngit diff --stat:\n${job.diffStat.slice(0, 4000)}`);
     lines.push(`\n=== CodeBuddy 回复 ===\n${response || "(无文本输出)"}`);
   } else {
-    lines.push(`\nerror: ${job.error?.slice(0, 1200) || "任务未完成"}`);
+    const errorText = job.error || "";
+    lines.push(`\nerror: ${errorText.slice(0, 1200) || "任务未完成"}`);
+    if (job.status === "failed" && /未找到 CodeBuddy Code CLI|ENOENT/i.test(errorText)) {
+      lines.push("提示：未检测到 CodeBuddy CLI，请在终端执行 `npm install -g @tencent-ai/codebuddy-code` 完成安装。");
+    } else if (job.status === "failed" && /Authentication required|Please login|UNAUTHENTICATED|未登录/i.test(errorText)) {
+      lines.push("提示：CodeBuddy CLI 未登录，请在终端运行 `codebuddy` 完成登录。");
+    }
     if (response) lines.push(`\n部分输出:\n${response}`);
   }
   if (job.status !== "running" && job.changedFiles?.length > 0) {
@@ -1037,6 +1069,29 @@ server.registerTool(
 );
 
 server.registerTool(
+  "app_recheck_cli",
+  {
+    title: "App Recheck CLI",
+    description: "Force recheck CodeBuddy CLI install and login health for the sidebar.",
+    inputSchema: { ...APP_SNAPSHOT_SELECTION },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const sid = appSessionId(args, extra);
+    const health = await loadCodebuddyHealth({ force: true });
+    if (health.installed) await loadCodebuddyModelCatalog({ force: true }).catch(() => {});
+    const snap = await buildAppSnapshot(
+      args.selected_job_id,
+      false,
+      args.scope || (sid ? "session" : "all"),
+      sid,
+      { cliHealth: health },
+    );
+    return { ...textResult("ok"), structuredContent: snap };
+  }
+);
+
+server.registerTool(
   "app_refresh_credits",
   {
     title: "App Refresh Credits",
@@ -1202,28 +1257,35 @@ process.on("SIGTERM", () => shutdown());
 process.stdin.on("end", () => shutdown());
 process.stdin.on("close", () => shutdown());
 
-try {
-  const { unclaimed } = store.reconcileStaleJobs({ relaunchUnclaimed: true });
-  const now = Date.now();
-  for (const job of unclaimed) {
-    if (now - Date.parse(job.updatedAt || job.startedAt) > 3000) launchRunner(job);
-  }
-} catch (error) {
-  process.emitWarning(`Startup job recovery failed (${error.code || error.name}): ${error.message}`);
-}
-try {
-  store.sweepExpiredTurnInputs();
-} catch (error) {
-  process.emitWarning(`Startup turn input sweep failed (${error.code || error.name}).`);
-}
-void loadCodebuddyModelCatalog().catch(() => {});
-void loadCodebuddyCredits({ dataDir: DATA_DIR }).catch(() => {});
-updateChecker.maybeScheduleCheck();
+const transport = new StdioServerTransport();
+await server.connect(transport);
+
+setImmediate(() => {
+  void (async () => {
+    try {
+      const { unclaimed } = store.reconcileStaleJobs({ relaunchUnclaimed: true });
+      const now = Date.now();
+      for (const job of unclaimed) {
+        if (now - Date.parse(job.updatedAt || job.startedAt) > 3000) launchRunner(job);
+      }
+    } catch (error) {
+      process.emitWarning(`Startup job recovery failed (${error.code || error.name}): ${error.message}`);
+    }
+    try {
+      store.sweepExpiredTurnInputs();
+    } catch (error) {
+      process.emitWarning(`Startup turn input sweep failed (${error.code || error.name}).`);
+    }
+    void loadCodebuddyCredits({ dataDir: DATA_DIR }).catch(() => {});
+    updateChecker.maybeScheduleCheck();
+    try {
+      const cliHealth = await loadCodebuddyHealth();
+      if (cliHealth.installed) void loadCodebuddyModelCatalog().catch(() => {});
+    } catch {}
+  })();
+});
 
 setInterval(() => {
   if (Date.now() < nextReconcileAt) return;
   reconcileIfNeeded();
 }, 1_000).unref();
-
-const transport = new StdioServerTransport();
-await server.connect(transport);

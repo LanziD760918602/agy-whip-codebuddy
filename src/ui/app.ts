@@ -2,6 +2,7 @@ import { App, applyDocumentTheme, applyHostStyleVariables } from "./mcp-app-clie
 import { DIFF_TRUNCATION_PREFIX, fileStatusClass, LIVE_DIFF_HEADER, renderDiff } from "./diff.ts";
 import { escapeHtml } from "./html.ts";
 import { setRichText } from "./markdown.ts";
+import { showToast } from "./toast.ts";
 
 declare const __APP_VERSION__: string;
 
@@ -479,16 +480,6 @@ function statusLabel(status: JobStatus): string {
   }
 }
 
-function showToast(node: HTMLElement, msg: string, isErr = false) {
-  node.textContent = msg;
-  node.classList.toggle("err", isErr);
-  if (msg) {
-    window.setTimeout(() => {
-      if (node.textContent === msg) node.textContent = "";
-    }, 3200);
-  }
-}
-
 function setButtonList(node: HTMLElement, html: string, key: string): boolean {
   if (buttonMarkup.get(node) === html) return false;
   const focused = document.activeElement;
@@ -782,7 +773,7 @@ async function saveDraftSettings(successMsg = "已保存，下一单生效") {
     ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
   };
   syncSettingsUi();
-  showToast(el.saveToast, "保存中…");
+  showToast(el.saveToast, "保存中…", false, 0);
   try {
     const res = await mutateSnapshot("app_update_settings", payload, (result) => {
       if (!result.isError && settingsRevision === savingRevision) savedRevision = savingRevision;
@@ -792,6 +783,7 @@ async function saveDraftSettings(successMsg = "已保存，下一单生效") {
         if (currentSnapshot?.settings) draftSettings = { ...currentSnapshot.settings };
         savedRevision = savingRevision;
         syncSettingsUi();
+        showToast(el.saveToast, "");
       }
       return;
     }
@@ -1121,7 +1113,7 @@ function renderEngineStatus(snap: Snapshot) {
   el.cliOnbLogin.hidden = showStatus !== "not_logged_in";
   el.cliOnbError.hidden = showStatus !== "error";
   if (!showStatus) {
-    el.cliOnbToast.textContent = "";
+    showToast(el.cliOnbToast, "");
     return;
   }
 
@@ -1551,7 +1543,7 @@ function resetSessionBinding(sessionId: string | null, jobId: string | null = nu
   el.tabEvents.replaceChildren();
   setButtonList(el.diffFiles, "", "data-uri");
   el.whipNote.value = "";
-  el.whipToast.textContent = "";
+  showToast(el.whipToast, "");
   el.btnSendWhip.disabled = false;
   boardMutation = null;
   el.boardComposer.removeAttribute("aria-busy");
@@ -1560,7 +1552,7 @@ function resetSessionBinding(sessionId: string | null, jobId: string | null = nu
   el.boardTarget.value = "all";
   el.boardConfirmRow.hidden = true;
   el.boardClear.setAttribute("aria-expanded", "false");
-  el.boardToast.textContent = "";
+  showToast(el.boardToast, "");
   setButtonList(el.boardPins, "", "data-pin-key");
   el.boardMessages.replaceChildren();
   renderedBoardSignature = null;

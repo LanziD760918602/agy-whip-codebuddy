@@ -254,6 +254,7 @@ function sanitizeJob(raw) {
     permissionMode: Object.hasOwn(PERMISSION_MODE_RANK, raw.permissionMode) ? raw.permissionMode : DEFAULT_SETTINGS.permissionMode,
     modelUsed: typeof raw.modelUsed === "string" ? raw.modelUsed : undefined,
     durationMs: typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs) ? raw.durationMs : undefined,
+    creditsUsed: typeof raw.creditsUsed === "number" && Number.isFinite(raw.creditsUsed) && raw.creditsUsed >= 0 ? Math.round(raw.creditsUsed * 100) / 100 : undefined,
     deniedToolCount: Number.isSafeInteger(raw.deniedToolCount) && raw.deniedToolCount >= 0 ? raw.deniedToolCount : undefined,
     tokenUsage: raw.tokenUsage && typeof raw.tokenUsage === "object" && !Array.isArray(raw.tokenUsage)
       ? {
@@ -462,6 +463,7 @@ function summarizeJob(j, includeProgress = true) {
     reasoningEffort: j.reasoningEffort,
     permissionMode: j.permissionMode,
     modelUsed: j.modelUsed,
+    creditsUsed: j.creditsUsed,
     startedAt: j.startedAt,
     updatedAt: j.updatedAt,
     finishedAt: j.finishedAt,

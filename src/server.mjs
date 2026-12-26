@@ -19,6 +19,7 @@ import {
 } from "./job-store.mjs";
 import { collectGitInfo, worktreeGit } from "./git-workspace.mjs";
 import { loadCodebuddyModelCatalog, getCachedModelCatalog } from "./codebuddy-models.mjs";
+import { getCachedCredits, isCreditsStale, loadCodebuddyCredits } from "./codebuddy-credits.mjs";
 import { formatJobWorkspace } from "./workspace.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -278,6 +279,7 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
       events: target.events.slice(-150),
       promptCount: target.prompts.length,
       durationMs: target.durationMs,
+      creditsUsed: target.creditsUsed,
       deniedToolCount: target.deniedToolCount,
       tokenUsage: target.tokenUsage,
       ...(includePrompts ? { prompts: target.prompts } : {}),
@@ -319,6 +321,7 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
     board: sessionId ? readBoard(DATA_DIR, sessionId) : null,
     boardAgentNames: [...new Set(sessionJobs.map((j) => j.agentName))],
     modelCatalog: currentModelCatalog(),
+    credits: currentCredits(),
   };
 }
 
@@ -326,6 +329,14 @@ function currentModelCatalog() {
   const catalog = getCachedModelCatalog();
   if (catalog.source === "loading") void loadCodebuddyModelCatalog().catch(() => {});
   return catalog;
+}
+
+function currentCredits() {
+  const credits = getCachedCredits();
+  if (credits.status === "loading" || isCreditsStale()) {
+    void loadCodebuddyCredits({ dataDir: DATA_DIR }).catch(() => {});
+  }
+  return credits;
 }
 
 function readMonitorHtml() {
@@ -1017,6 +1028,22 @@ server.registerTool(
 );
 
 server.registerTool(
+  "app_refresh_credits",
+  {
+    title: "App Refresh Credits",
+    description: "Force incremental refresh of CodeBuddy local credit consumption ledger.",
+    inputSchema: { ...APP_SNAPSHOT_SELECTION },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const sid = appSessionId(args, extra);
+    await loadCodebuddyCredits({ dataDir: DATA_DIR, force: true });
+    const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
+    return { content: [{ type: "text", text: "credits refreshed" }], structuredContent: snap };
+  }
+);
+
+server.registerTool(
   "app_update_settings",
   {
     title: "App Update Settings",
@@ -1155,6 +1182,7 @@ try {
   process.emitWarning(`Startup turn input sweep failed (${error.code || error.name}).`);
 }
 void loadCodebuddyModelCatalog().catch(() => {});
+void loadCodebuddyCredits({ dataDir: DATA_DIR }).catch(() => {});
 
 setInterval(() => {
   if (Date.now() < nextReconcileAt) return;

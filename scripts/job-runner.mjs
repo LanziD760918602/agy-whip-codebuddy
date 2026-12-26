@@ -13,7 +13,7 @@ const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 const PROGRESS_FIELDS = [
   "events", "lastResponse", "diffStat", "diffText", "changedFiles", "threadId", "cwd",
   "worktreePath", "worktreeBase", "worktreePreparing", "originRepoRoot",
-  "permissionMode", "cbSessionId", "modelUsed", "durationMs", "deniedToolCount", "tokenUsage",
+  "permissionMode", "cbSessionId", "modelUsed", "durationMs", "creditsUsed", "deniedToolCount", "tokenUsage",
 ];
 const TRANSIENT_SIGNAL_ERRORS = new Set(["ENOENT", "EBUSY", "EPERM", "EACCES", "EINTR", "EAGAIN"]);
 const DEFAULT_ABORT_REASON = "任务已被中止";

@@ -942,7 +942,92 @@
     .model-custom-pick { justify-content: flex-start; color: var(--accent); font-size: 11.5px; }
     .model-custom-pick code { font-family: var(--mono); overflow-wrap: anywhere; }
 
-    .detail-badges { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+    .status-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      min-height: 18px;
+      margin-top: -12px;
+      padding-inline: 4px;
+      color: var(--ink-3);
+      font-size: 11px;
+      line-height: 1.25;
+    }
+    .credits-strip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 6px;
+      margin-inline-start: -6px;
+      border-radius: var(--radius-sm);
+      color: var(--ink-3);
+      font: 11px var(--mono);
+      text-align: left;
+    }
+    .credits-strip:hover:not(:disabled) {
+      background: var(--surface-subtle);
+      color: var(--ink-1);
+    }
+    .credits-strip.busy .refresh-glyph { animation: spin 0.8s linear infinite; }
+    .credits-strip .refresh-glyph { margin-right: 0; font-size: 11.5px; opacity: 0.78; }
+    #version-text {
+      margin-inline-start: auto;
+      font: 10.5px var(--mono);
+      opacity: 0.72;
+    }
+
+    #effort-seg {
+      grid-template-columns: repeat(auto-fit, minmax(46px, 1fr));
+    }
+    #permission-mode-seg, #permission-ceiling-seg {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+    #effort-seg button, #permission-mode-seg button, #permission-ceiling-seg button {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      padding: 6px 6px;
+    }
+    .save-row:has(.toast:empty) { display: none; }
+
+    .detail-head {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
+    }
+    .detail-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+    .detail-title-row .section-title {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .detail-meta-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-width: 0;
+    }
+    .detail-meta-row .section-meta {
+      text-align: left;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .detail-wt-hint {
+      font-size: 11px;
+      color: var(--ink-3);
+    }
   </style>
 </head>
 <body>
@@ -956,10 +1041,17 @@
         </span>
       </div>
       <div class="topbar-actions">
-        <span id="version-text" class="section-meta"></span>
         <button type="button" id="btn-refresh" title="刷新状态">刷新</button>
       </div>
     </header>
+
+    <div class="status-strip">
+      <button type="button" class="credits-strip" id="credits-strip" title="本地 CodeBuddy CLI 积分消耗账本（每 10 分钟自动刷新，点击立即刷新）">
+        <span id="credits-text">积分统计中…</span>
+        <span class="refresh-glyph" aria-hidden="true">↻</span>
+      </button>
+      <span id="version-text"></span>
+    </div>
 
     <nav class="seg view-switcher" aria-label="监工视图">
       <button type="button" class="active" id="view-jobs" aria-pressed="true" aria-controls="jobs-view">任务监控</button>
@@ -1007,49 +1099,48 @@
 
         <div class="field">
           <div class="field-label">
-            <label for="effort-select">思考强度</label>
-            <span class="field-hint">--effort</span>
+            <span>思考强度</span>
+            <span class="field-hint">--effort · 点选即保存</span>
           </div>
-          <select id="effort-select">
-            <option value="">跟随默认</option>
-            <option value="minimal">minimal</option>
-            <option value="low">low</option>
-            <option value="medium">medium</option>
-            <option value="high">high</option>
-            <option value="xhigh">xhigh</option>
-            <option value="max">max</option>
-          </select>
+          <div class="seg" id="effort-seg" role="group" aria-label="思考强度">
+            <button type="button" data-effort="" aria-pressed="true" title="跟随 CodeBuddy CLI 默认思考强度">默认</button>
+            <button type="button" data-effort="minimal" aria-pressed="false">minimal</button>
+            <button type="button" data-effort="low" aria-pressed="false">low</button>
+            <button type="button" data-effort="medium" aria-pressed="false">medium</button>
+            <button type="button" data-effort="high" aria-pressed="false">high</button>
+            <button type="button" data-effort="xhigh" aria-pressed="false">xhigh</button>
+            <button type="button" data-effort="max" aria-pressed="false">max</button>
+          </div>
         </div>
 
         <div class="field">
           <div class="field-label">
-            <label for="permission-mode-select">默认权限档位</label>
-            <span class="field-hint">permission_mode</span>
+            <span>默认权限档位</span>
+            <span class="field-hint">permission_mode · 超上限项自动锁定</span>
           </div>
-          <select id="permission-mode-select">
-            <option value="read-only">只读 read-only</option>
-            <option value="acceptEdits">编辑放行 acceptEdits</option>
-            <option value="auto">自动施工 auto</option>
-            <option value="bypassPermissions">完全权限 bypassPermissions</option>
-          </select>
+          <div class="seg" id="permission-mode-seg" role="group" aria-label="默认权限档位">
+            <button type="button" data-permission-mode="read-only" aria-pressed="false" title="只读审查/讨论（read-only：dontAsk + 隔离黑板）">只读</button>
+            <button type="button" data-permission-mode="acceptEdits" aria-pressed="false" title="仅自动放行文件编辑（acceptEdits）">编辑放行</button>
+            <button type="button" data-permission-mode="auto" aria-pressed="true" title="默认施工档，AI 自动审批常规操作（auto）">自动施工</button>
+            <button type="button" data-permission-mode="bypassPermissions" aria-pressed="false" title="跳过常规权限弹窗，保留 CLI HIGH/CRITICAL 防护（bypassPermissions）">完全权限</button>
+          </div>
         </div>
 
         <div class="field">
           <div class="field-label">
-            <label for="permission-ceiling-select">最高权限上限</label>
+            <span>最高权限上限</span>
             <span class="field-hint">限制单次派单权限天花板</span>
           </div>
-          <select id="permission-ceiling-select">
-            <option value="read-only">只读 read-only</option>
-            <option value="acceptEdits">编辑放行 acceptEdits</option>
-            <option value="auto">自动施工 auto</option>
-            <option value="bypassPermissions">完全权限 bypassPermissions</option>
-          </select>
+          <div class="seg" id="permission-ceiling-seg" role="group" aria-label="最高权限上限">
+            <button type="button" data-permission-ceiling="read-only" aria-pressed="false" title="上限：仅允许只读（read-only）">只读</button>
+            <button type="button" data-permission-ceiling="acceptEdits" aria-pressed="false" title="上限：最多允许编辑放行（acceptEdits）">编辑放行</button>
+            <button type="button" data-permission-ceiling="auto" aria-pressed="true" title="上限：最多允许自动施工（auto）">自动施工</button>
+            <button type="button" data-permission-ceiling="bypassPermissions" aria-pressed="false" title="上限：解锁完全权限（bypassPermissions）">完全权限</button>
+          </div>
         </div>
 
         <div class="save-row">
           <span class="toast" id="save-toast" role="status" aria-live="polite"></span>
-          <button type="button" class="primary" id="btn-save-settings">保存默认设置</button>
         </div>
       </div>
     </section>
@@ -1071,13 +1162,17 @@
     </section>
 
     <section class="surface" id="detail-card" style="display:none;">
-      <div class="section-head">
-        <span class="section-title" id="detail-title">任务详情</span>
-        <span class="detail-badges">
-          <span class="badge warn" id="detail-perm-badge" hidden>完全权限 bypassPermissions</span>
+      <div class="detail-head">
+        <div class="detail-title-row">
+          <span class="section-title" id="detail-title">任务详情</span>
+          <span class="badge" id="detail-status-badge"></span>
+        </div>
+        <div class="detail-meta-row">
+          <span class="badge warn" id="detail-perm-badge" hidden>完全权限</span>
           <span class="badge warn" id="detail-denied-badge" hidden></span>
           <span class="section-meta" id="detail-meta"></span>
-        </span>
+          <span class="section-meta" id="detail-usage" hidden></span>
+        </div>
       </div>
       <button type="button" class="detail-workspace" id="detail-workspace" hidden>
         <span id="workspace-mode"></span><span id="workspace-path"></span>
@@ -1110,9 +1205,10 @@
 
       <div class="action-bar">
         <div class="action-row">
-          <div style="display:flex; gap:8px;">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
             <button type="button" class="danger" id="btn-abort-job" style="display:none;">一键急停</button>
             <button type="button" class="soft" id="btn-delete-job">删除记录</button>
+            <span class="detail-wt-hint" id="detail-wt-hint" hidden>Worktree 待清理（合并并清理后可删记录）</span>
           </div>
           <span class="section-meta" id="detail-thread"></span>
         </div>

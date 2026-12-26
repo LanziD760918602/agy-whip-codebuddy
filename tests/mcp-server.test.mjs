@@ -38,18 +38,32 @@ function jobIdFrom(text) {
 test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abort/board flows", async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-mcp-data-"));
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-mcp-work-"));
+  const cbConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-mcp-cfg-"));
+  const ledgerFile = path.join(cbConfigDir, "projects", "demo", "sess-ledger.jsonl");
+  fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+  const nowIso = new Date().toISOString();
+  const twoDaysAgoIso = new Date(Date.now() - 2 * 86_400_000).toISOString();
+  fs.writeFileSync(
+    ledgerFile,
+    [
+      JSON.stringify({ type: "credit-usage", timestamp: nowIso, providerData: { requestId: "r-today", stageId: "1", credit: 2.5 } }),
+      JSON.stringify({ type: "credit-usage", timestamp: twoDaysAgoIso, providerData: { requestId: "r-week", stageId: "1", credit: 4 } }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
   let client;
   t.after(async () => {
     try { await client?.close(); } catch {}
     await new Promise((r) => setTimeout(r, 300));
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 3 });
     fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 3 });
+    fs.rmSync(cbConfigDir, { recursive: true, force: true, maxRetries: 3 });
   });
 
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(ROOT, "src", "server.mjs"), "--data-dir", dataDir],
-    env: { ...process.env, CODEBUDDY_BINARY_PATH: FAKE_CLI },
+    env: { ...process.env, CODEBUDDY_BINARY_PATH: FAKE_CLI, CODEBUDDY_CONFIG_DIR: cbConfigDir },
     stderr: "pipe",
   });
   client = new Client({ name: "codebuddy-overseer-test", version: "1.0.0" });
@@ -62,7 +76,7 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
     "open_codebuddy_monitor", "codebuddy_dispatch", "codebuddy_whip", "codebuddy_status",
     "codebuddy_trace", "codebuddy_abort", "codebuddy_worktree_cleanup",
     "board_read", "board_post", "board_pin", "board_clear",
-    "app_get_snapshot", "app_update_settings", "app_refresh_models", "app_abort_job", "app_delete_job", "app_clear_history",
+    "app_get_snapshot", "app_update_settings", "app_refresh_models", "app_refresh_credits", "app_abort_job", "app_delete_job", "app_clear_history",
   ]) {
     assert.ok(names.has(expected), `missing tool ${expected}`);
   }
@@ -80,6 +94,8 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   assert.deepEqual(snapTool._meta?.ui?.visibility, ["app"]);
   const refreshModelsTool = tools.find((tool) => tool.name === "app_refresh_models");
   assert.deepEqual(refreshModelsTool._meta?.ui?.visibility, ["app"]);
+  const refreshCreditsTool = tools.find((tool) => tool.name === "app_refresh_credits");
+  assert.deepEqual(refreshCreditsTool._meta?.ui?.visibility, ["app"]);
   assert.ok(dispatchTool.inputSchema.properties.max_turns && dispatchTool.inputSchema.properties.autocompact);
   const permEnum = dispatchTool.inputSchema.properties.permission_mode.enum || dispatchTool.inputSchema.properties.permission_mode.anyOf;
   assert.ok(JSON.stringify(permEnum).includes("bypassPermissions"));
@@ -212,6 +228,19 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   assert.equal("update" in snap.structuredContent, false);
   assert.equal("models" in snap.structuredContent, false);
   assert.ok(snap.structuredContent.modelCatalog && Array.isArray(snap.structuredContent.modelCatalog.models));
+  assert.ok(snap.structuredContent.credits && typeof snap.structuredContent.credits.autoRefreshMs === "number");
+
+  // Credits refresh: append a new local credit entry and invoke app_refresh_credits
+  fs.appendFileSync(
+    ledgerFile,
+    JSON.stringify({ type: "credit-usage", timestamp: new Date().toISOString(), providerData: { requestId: "r-extra", stageId: "1", credit: 1.5 } }) + "\n",
+    "utf8",
+  );
+  const creditsRef = await client.callTool({ name: "app_refresh_credits", arguments: { session_id: sid } });
+  assert.equal(creditsRef.isError, undefined, textOf(creditsRef));
+  assert.equal(creditsRef.structuredContent.credits?.status, "available");
+  assert.equal(creditsRef.structuredContent.credits?.todayCredits, 4);
+  assert.equal(creditsRef.structuredContent.credits?.weekCredits, 8);
 
   // changed_files surfaced for model even without git diffStat (e.g. untracked-only files).
   const fsStore = (await import("../src/job-store.mjs")).createJobStore({ dataDir, instanceId: `inst_test_${process.pid}` });

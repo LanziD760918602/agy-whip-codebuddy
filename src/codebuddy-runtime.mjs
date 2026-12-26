@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import path from "node:path";
 import { buildCodebuddyTurnArgs, resolveCodebuddyLaunchSpec } from "./codebuddy-launch.mjs";
+import { readSessionCredits } from "./codebuddy-credits.mjs";
 import { collectGitInfo, killProcessTree, killProcessTreeSync } from "./git-workspace.mjs";
 import { MAX_STORED_TURN_RESPONSE_CHARS, sliceTailSurrogateSafe } from "./job-store.mjs";
 import { createLineSplitter, describeToolUse, extractToolResultInfo, resolveTurnOutcome, shorten } from "./codebuddy-stream.mjs";
@@ -125,8 +126,12 @@ export async function runCodebuddyTurn(job, input, {
         stderrTail,
       });
       // Freeze git snapshot before flipping status, matching upstream runner ordering.
-      const gitInfo = await collectGitInfo(job.cwd, job.worktreeBase).catch(() => null);
+      const [gitInfo, creditsUsed] = await Promise.all([
+        collectGitInfo(job.cwd, job.worktreeBase).catch(() => null),
+        readSessionCredits(job.cbSessionId).catch(() => undefined),
+      ]);
       if (gitInfo) Object.assign(job, gitInfo);
+      if (typeof creditsUsed === "number" && Number.isFinite(creditsUsed)) job.creditsUsed = creditsUsed;
       job.lastResponse = outcome.response || job.lastResponse || "";
       job.durationMs = typeof resultObj?.duration_ms === "number" ? resultObj.duration_ms : job.durationMs;
       if (resultObj?.usage && typeof resultObj.usage === "object") {

@@ -22,10 +22,18 @@ const PERMISSION_MODES: PermissionMode[] = ["read-only", "acceptEdits", "auto", 
 const PERMISSION_RANK: Record<PermissionMode, number> = { "read-only": 0, acceptEdits: 1, auto: 2, bypassPermissions: 3 };
 const PERMISSION_MODE_LABELS: Record<PermissionMode, string> = {
   "read-only": "只读",
-  acceptEdits: "编辑放行 acceptEdits",
-  auto: "自动施工 auto",
-  bypassPermissions: "完全权限 bypassPermissions",
+  acceptEdits: "编辑放行",
+  auto: "自动施工",
+  bypassPermissions: "完全权限",
 };
+const PERMISSION_MODE_TIPS: Record<PermissionMode, string> = {
+  "read-only": "只读审查/讨论（read-only：dontAsk + 隔离黑板）",
+  acceptEdits: "仅自动放行文件编辑（acceptEdits）",
+  auto: "默认施工档，AI 自动审批常规操作（auto）",
+  bypassPermissions: "跳过常规权限弹窗，保留 CLI HIGH/CRITICAL 防护（bypassPermissions）",
+};
+const RECENT_MODELS_KEY = "cb-overseer:recent-models";
+const MAX_RECENT_MODELS = 3;
 function safePermissionMode(value: unknown): PermissionMode {
   return PERMISSION_MODES.includes(value as PermissionMode) ? (value as PermissionMode) : "auto";
 }
@@ -86,6 +94,7 @@ interface JobSummary {
   reasoningEffort: string;
   permissionMode: string;
   modelUsed?: string;
+  creditsUsed?: number;
   startedAt: string;
   updatedAt: string;
   finishedAt?: string;
@@ -104,6 +113,25 @@ interface JobDetail extends JobSummary {
   isLiveWorktreeDiff?: boolean;
   durationMs?: number;
   deniedToolCount?: number;
+  tokenUsage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+  };
+}
+
+interface CreditsSummary {
+  status: "available" | "loading" | "unavailable";
+  source: string;
+  todayCredits: number;
+  weekCredits: number;
+  todayDate?: string;
+  scannedFiles?: number;
+  parsedFiles?: number;
+  updatedAt?: string;
+  autoRefreshMs?: number;
+  error?: string;
 }
 
 interface ModelCatalogItem {
@@ -151,6 +179,7 @@ interface Snapshot {
   board: BoardData | null;
   boardAgentNames: string[];
   modelCatalog?: ModelCatalog;
+  credits?: CreditsSummary;
 }
 
 const ALLOWED_STATUS_CLASS = new Set<JobStatus>(["running", "completed", "failed", "aborted"]);
@@ -237,6 +266,8 @@ const el = {
   engineText: document.getElementById("engine-text")!,
   engineError: document.getElementById("engine-error")!,
   btnRefresh: document.getElementById("btn-refresh") as HTMLButtonElement,
+  creditsStrip: document.getElementById("credits-strip") as HTMLButtonElement,
+  creditsText: document.getElementById("credits-text")!,
   versionText: document.getElementById("version-text")!,
   viewJobs: document.getElementById("view-jobs") as HTMLButtonElement,
   viewBoard: document.getElementById("view-board") as HTMLButtonElement,
@@ -269,19 +300,20 @@ const el = {
   modelDropdown: document.getElementById("model-dropdown")!,
   modelSearch: document.getElementById("model-search") as HTMLInputElement,
   modelList: document.getElementById("model-list")!,
-  effortSelect: document.getElementById("effort-select") as HTMLSelectElement,
-  permissionModeSelect: document.getElementById("permission-mode-select") as HTMLSelectElement,
-  permissionCeilingSelect: document.getElementById("permission-ceiling-select") as HTMLSelectElement,
-  btnSaveSettings: document.getElementById("btn-save-settings") as HTMLButtonElement,
+  effortSeg: document.getElementById("effort-seg")!,
+  permissionModeSeg: document.getElementById("permission-mode-seg")!,
+  permissionCeilingSeg: document.getElementById("permission-ceiling-seg")!,
   saveToast: document.getElementById("save-toast")!,
   scopePills: document.getElementById("scope-pills")!,
   btnClearHistory: document.getElementById("btn-clear-history") as HTMLButtonElement,
   jobsList: document.getElementById("jobs-list")!,
   detailCard: document.getElementById("detail-card")!,
   detailTitle: document.getElementById("detail-title")!,
+  detailStatusBadge: document.getElementById("detail-status-badge")!,
   detailPermBadge: document.getElementById("detail-perm-badge")!,
   detailDeniedBadge: document.getElementById("detail-denied-badge")!,
   detailMeta: document.getElementById("detail-meta")!,
+  detailUsage: document.getElementById("detail-usage")!,
   detailWorkspace: document.getElementById("detail-workspace") as HTMLButtonElement,
   workspaceMode: document.getElementById("workspace-mode")!,
   workspacePath: document.getElementById("workspace-path")!,
@@ -297,6 +329,7 @@ const el = {
   diffContent: document.getElementById("diff-content")!,
   btnAbortJob: document.getElementById("btn-abort-job") as HTMLButtonElement,
   btnDeleteJob: document.getElementById("btn-delete-job") as HTMLButtonElement,
+  detailWtHint: document.getElementById("detail-wt-hint")!,
   whipBox: document.getElementById("whip-box")!,
   whipNote: document.getElementById("whip-note") as HTMLTextAreaElement,
   whipToast: document.getElementById("whip-toast")!,
@@ -323,7 +356,60 @@ function fmtDuration(startIso: string, endIso?: string): string {
   if (Number.isNaN(s) || Number.isNaN(e)) return "";
   const sec = Math.max(0, Math.round((e - s) / 1000));
   if (sec < 60) return `${sec}s`;
-  return `${Math.floor(sec / 60)}m${sec % 60}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m${sec % 60}s`;
+  return `${Math.floor(sec / 3600)}h${Math.floor((sec % 3600) / 60)}m`;
+}
+
+function fmtCredits(value: number): string {
+  if (!Number.isFinite(value)) return "0";
+  return Number.isInteger(value) ? String(value) : value.toFixed(2).replace(/0$/, "");
+}
+
+function fmtTokens(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "0";
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}k`;
+  return String(Math.round(value));
+}
+
+function formatDetailUsage(detail: JobDetail): string {
+  const parts: string[] = [];
+  if (typeof detail.creditsUsed === "number" && Number.isFinite(detail.creditsUsed) && detail.creditsUsed > 0) {
+    parts.push(`${fmtCredits(detail.creditsUsed)} 积分`);
+  }
+  const u = detail.tokenUsage;
+  if (u) {
+    const inp = Number(u.input_tokens) || 0;
+    const out = Number(u.output_tokens) || 0;
+    const cacheRead = Number(u.cache_read_input_tokens) || 0;
+    if (inp > 0 || out > 0) {
+      const denom = inp + cacheRead;
+      const hitPct = cacheRead > 0 && denom > 0 ? Math.round((cacheRead / denom) * 100) : 0;
+      parts.push(`${fmtTokens(inp)} in / ${fmtTokens(out)} out${hitPct > 0 ? ` · 缓存 ${hitPct}%` : ""}`);
+    }
+  }
+  return parts.join(" · ");
+}
+
+function readRecentModels(): string[] {
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(RECENT_MODELS_KEY) || "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((v): v is string => typeof v === "string" && Boolean(v.trim())).slice(0, MAX_RECENT_MODELS);
+  } catch {
+    return [];
+  }
+}
+
+function recordRecentModel(modelId: string) {
+  const clean = modelId.trim();
+  if (!clean) return;
+  try {
+    const next = [clean, ...readRecentModels().filter((id) => id !== clean)].slice(0, MAX_RECENT_MODELS);
+    window.localStorage.setItem(RECENT_MODELS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore restricted storage environments.
+  }
 }
 
 function fmtTime(iso: string): string {
@@ -380,10 +466,34 @@ function syncSettingsUi() {
   const triggerText = draftSettings.model ? shortModelName(draftSettings.model) : "跟随 CLI 默认";
   el.modelTriggerText.textContent = triggerText;
   el.modelTrigger.title = draftSettings.model || "跟随 CodeBuddy CLI 默认模型";
-  if (document.activeElement !== el.effortSelect) el.effortSelect.value = draftSettings.reasoningEffort;
-  el.permissionModeSelect.value = draftSettings.permissionMode;
-  el.permissionCeilingSelect.value = draftSettings.permissionCeiling;
-  const summaryText = `${draftSettings.model || "默认模型"} · ${draftSettings.reasoningEffort || "默认强度"} · ${permissionModeLabel(draftSettings.permissionMode)}`;
+
+  el.effortSeg.querySelectorAll<HTMLButtonElement>("button[data-effort]").forEach((btn) => {
+    const active = (btn.dataset.effort ?? "") === draftSettings.reasoningEffort;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+
+  const ceilingRank = PERMISSION_RANK[draftSettings.permissionCeiling];
+  el.permissionModeSeg.querySelectorAll<HTMLButtonElement>("button[data-permission-mode]").forEach((btn) => {
+    const mode = safePermissionMode(btn.dataset.permissionMode);
+    const active = mode === draftSettings.permissionMode;
+    const locked = PERMISSION_RANK[mode] > ceilingRank;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+    btn.disabled = locked;
+    btn.title = locked
+      ? `超出当前最高权限上限（${permissionModeLabel(draftSettings.permissionCeiling)}），请先调高上限`
+      : PERMISSION_MODE_TIPS[mode];
+  });
+
+  el.permissionCeilingSeg.querySelectorAll<HTMLButtonElement>("button[data-permission-ceiling]").forEach((btn) => {
+    const mode = safePermissionMode(btn.dataset.permissionCeiling);
+    const active = mode === draftSettings.permissionCeiling;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+
+  const summaryText = `${draftSettings.model ? shortModelName(draftSettings.model) : "默认模型"} · ${draftSettings.reasoningEffort || "默认强度"} · ${permissionModeLabel(draftSettings.permissionMode)}`;
   el.settingsSummary.textContent = summaryText;
   el.settingsSummary.title = summaryText;
   renderModelList();
@@ -407,9 +517,20 @@ function renderModelList() {
   const matches = (m: ModelCatalogItem) =>
     !needle || m.id.toLowerCase().includes(needle) || shortModelName(m.id).toLowerCase().includes(needle) || String(m.name || "").toLowerCase().includes(needle);
 
-  const official = models.filter((m) => !m.custom && matches(m)).map((m) => ({ ...m, label: m.name || m.id }));
-  const local = models.filter((m) => m.custom && matches(m)).map((m) => ({ ...m, label: m.name || shortModelName(m.id) }));
-  if (selected && !models.some((m) => m.id === selected)) {
+  const byId = new Map(models.map((m) => [m.id, m]));
+  const recentIds = !needle ? readRecentModels() : [];
+  const recentItems = recentIds
+    .map((id) => {
+      const found = byId.get(id);
+      if (found) return { ...found, label: found.name || shortModelName(found.id) };
+      return { id, name: shortModelName(id), custom: id.startsWith("custom-local:"), label: `${shortModelName(id)}（最近）` };
+    })
+    .filter(matches);
+  const recentSet = new Set(recentItems.map((m) => m.id));
+
+  const official = models.filter((m) => !m.custom && !recentSet.has(m.id) && matches(m)).map((m) => ({ ...m, label: m.name || m.id }));
+  const local = models.filter((m) => m.custom && !recentSet.has(m.id) && matches(m)).map((m) => ({ ...m, label: m.name || shortModelName(m.id) }));
+  if (selected && !models.some((m) => m.id === selected) && !recentSet.has(selected)) {
     const savedItem: ModelCatalogItem & { label: string } = {
       id: selected, name: `${shortModelName(selected)}（不在列表）`, custom: selected.startsWith("custom-local:"), label: `${shortModelName(selected)}（不在列表）`,
     };
@@ -439,7 +560,7 @@ function renderModelList() {
   const customRow = q && !exact
     ? `<button type="button" class="model-option model-custom-pick" data-custom-model="${escapeHtml(q)}">使用自定义模型：<code>${escapeHtml(q)}</code></button>`
     : "";
-  const body = defaultRow + renderGroup("官方模型", official) + renderGroup("本地自定义模型", local) + customRow;
+  const body = defaultRow + renderGroup("最近使用", recentItems) + renderGroup("官方模型", official) + renderGroup("本地自定义模型", local) + customRow;
   const html = body || `<div class="diff-empty">${catalog?.source === "unavailable" ? "模型列表读取失败，可点击「刷新模型」重试或直接输入自定义模型 ID。" : "模型列表尚未就绪，可点击「刷新模型」或输入自定义模型 ID。"}</div>`;
   setButtonList(el.modelList, html, "data-model-id");
 }
@@ -452,12 +573,55 @@ function closeModelDropdown(restoreFocus = false) {
   if (restoreFocus) el.modelTrigger.focus({ preventScroll: true });
 }
 
-function pickModel(value: string) {
-  draftSettings.model = value.trim().slice(0, 120);
-  settingsRevision += 1;
-  closeModelDropdown(false);
+async function saveDraftSettings(successMsg = "已保存，下一单生效") {
+  const savingRevision = ++settingsRevision;
+  const payload = {
+    ...scopeArgs(),
+    model: draftSettings.model.trim(),
+    reasoning_effort: draftSettings.reasoningEffort,
+    permission_mode: draftSettings.permissionMode,
+    permission_ceiling: draftSettings.permissionCeiling,
+    ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
+  };
   syncSettingsUi();
+  showToast(el.saveToast, "保存中…");
+  try {
+    const res = await mutateSnapshot("app_update_settings", payload, (result) => {
+      if (!result.isError && settingsRevision === savingRevision) savedRevision = savingRevision;
+    });
+    if (!res || settingsRevision !== savingRevision) {
+      if (!res && settingsRevision === savingRevision) {
+        if (currentSnapshot?.settings) draftSettings = { ...currentSnapshot.settings };
+        savedRevision = savingRevision;
+        syncSettingsUi();
+      }
+      return;
+    }
+    if (res.isError) {
+      if (currentSnapshot?.settings) draftSettings = { ...currentSnapshot.settings };
+      savedRevision = settingsRevision;
+      syncSettingsUi();
+      showToast(el.saveToast, res.content?.[0]?.text || "保存失败", true);
+      return;
+    }
+    showToast(el.saveToast, successMsg);
+  } catch (e) {
+    if (settingsRevision !== savingRevision) return;
+    if (currentSnapshot?.settings) draftSettings = { ...currentSnapshot.settings };
+    savedRevision = settingsRevision;
+    syncSettingsUi();
+    showToast(el.saveToast, `保存失败: ${String(e)}`, true);
+  }
+}
+
+function pickModel(value: string) {
+  const next = value.trim().slice(0, 120);
+  closeModelDropdown(false);
   el.modelTrigger.focus({ preventScroll: true });
+  if (next === draftSettings.model) return;
+  draftSettings.model = next;
+  if (next) recordRecentModel(next);
+  void saveDraftSettings();
 }
 
 function markdownEnabled(): boolean {
@@ -650,6 +814,24 @@ function renderVersion(snap: Snapshot | null) {
   el.versionText.textContent = "v" + v.replace(/^v/, "");
 }
 
+function renderCredits(snap: Snapshot | null) {
+  const c = snap?.credits;
+  if (!c || c.status === "loading") {
+    el.creditsText.textContent = "积分统计中…";
+    el.creditsStrip.title = "正在读取本地 CodeBuddy CLI 积分消耗账本…";
+    return;
+  }
+  const updated = c.updatedAt ? fmtTime(c.updatedAt) : "";
+  if (c.status === "unavailable") {
+    el.creditsText.textContent = "本地积分账本暂不可用";
+    el.creditsStrip.title = `${c.error || "无法读取本地积分账本"}\n点击重试`;
+    return;
+  }
+  el.creditsText.textContent = `今日 ${fmtCredits(c.todayCredits)} · 7日 ${fmtCredits(c.weekCredits)} 积分`;
+  const mins = Math.round((c.autoRefreshMs ?? 600_000) / 60_000);
+  el.creditsStrip.title = `本地 CodeBuddy CLI 积分消耗账本（含本插件与终端会话，精确去重）\n自动刷新间隔：${mins} 分钟 · 点击立即刷新${updated ? `\n上次刷新：${updated}` : ""}`;
+}
+
 function workspaceBadge(workspace?: JobWorkspace) {
   if (!workspace?.label) return "";
   const { kind, label, copyPath, shortPath } = workspace;
@@ -695,6 +877,7 @@ function renderSnapshot(snap: Snapshot) {
   }
   currentSnapshot = snap;
   renderVersion(snap);
+  renderCredits(snap);
   applyMarkdownSettings(snap.settings);
   syncMarkdownUi();
   sessionDirectory = snap.sessions;
@@ -755,6 +938,10 @@ function renderSnapshot(snap: Snapshot) {
       const sel = j.jobId === selectedJobId ? "selected" : "";
       const whipBadge =
         j.whipCount > 0 ? `<span class="badge whip">第 ${j.whipCount} 鞭</span>` : "";
+      const creditBadge =
+        typeof j.creditsUsed === "number" && j.creditsUsed > 0
+          ? `<span class="badge meta">${escapeHtml(fmtCredits(j.creditsUsed))} 积分</span>`
+          : "";
       const dur = fmtDuration(j.startedAt, j.finishedAt);
       return `
         <button type="button" class="job-item ${sel}" data-job-id="${escapeHtml(j.jobId)}" aria-current="${j.jobId === selectedJobId ? "true" : "false"}">
@@ -768,6 +955,7 @@ function renderSnapshot(snap: Snapshot) {
             <span class="badge ${j.permissionMode === "bypassPermissions" ? "warn" : "meta"}">${escapeHtml(permissionModeLabel(j.permissionMode))}</span>
             ${workspaceBadge(j.workspace)}
             ${whipBadge}
+            ${creditBadge}
             <span class="badge meta">${escapeHtml(dur)}</span>
           </div>
         </button>`;
@@ -803,15 +991,21 @@ function renderSnapshot(snap: Snapshot) {
   const detailStatus = safeStatus(detail.status);
   el.detailCard.style.display = "flex";
   el.detailTitle.textContent = detail.title;
+  el.detailTitle.title = detail.title;
+  el.detailStatusBadge.className = `badge ${detailStatus}`;
+  el.detailStatusBadge.textContent = statusLabel(detailStatus);
   const detailModel = detail.modelUsed || detail.model || "默认模型";
   const durText = typeof detail.durationMs === "number" && Number.isFinite(detail.durationMs)
-    ? `${(detail.durationMs / 1000).toFixed(1)}s`
+    ? (detail.durationMs >= 60_000 ? fmtDuration(detail.startedAt, detail.finishedAt) : `${(detail.durationMs / 1000).toFixed(1)}s`)
     : fmtDuration(detail.startedAt, detail.finishedAt);
   const deniedCount = detail.deniedToolCount || 0;
   el.detailPermBadge.hidden = detail.permissionMode !== "bypassPermissions";
   el.detailDeniedBadge.hidden = deniedCount <= 0;
   if (deniedCount > 0) el.detailDeniedBadge.textContent = `被拒 ${deniedCount} 次`;
-  el.detailMeta.textContent = `${detail.agentName} · ${statusLabel(detailStatus)} · ${permissionModeLabel(detail.permissionMode)} · ${detailModel} · 耗时 ${durText}`;
+  el.detailMeta.textContent = `${detail.agentName} · ${permissionModeLabel(detail.permissionMode)} · ${detailModel} · 耗时 ${durText}`;
+  const usageText = formatDetailUsage(detail);
+  el.detailUsage.hidden = !usageText;
+  if (usageText) el.detailUsage.textContent = usageText;
   el.detailThread.textContent = detail.threadId ? detail.threadId.slice(0, 14) : detail.jobId;
   renderDetailWorkspace(detail.workspace, switchedJob);
 
@@ -872,6 +1066,7 @@ function renderSnapshot(snap: Snapshot) {
 
   el.btnAbortJob.style.display = detailStatus === "running" ? "inline-block" : "none";
   el.btnDeleteJob.style.display = detailStatus === "running" || detail.worktreePath ? "none" : "inline-block";
+  el.detailWtHint.hidden = !(detailStatus !== "running" && detail.worktreePath);
   el.whipBox.style.display = canSendMessage && detail.threadId ? "flex" : "none";
 }
 
@@ -1310,57 +1505,63 @@ el.btnRefreshModels.addEventListener("click", async () => {
   }
 });
 
-el.effortSelect.addEventListener("change", () => {
-  draftSettings.reasoningEffort = el.effortSelect.value;
-  settingsRevision += 1;
-  syncSettingsUi();
-});
-
-el.permissionModeSelect.addEventListener("change", () => {
-  draftSettings.permissionMode = safePermissionMode(el.permissionModeSelect.value);
-  if (PERMISSION_RANK[draftSettings.permissionMode] > PERMISSION_RANK[draftSettings.permissionCeiling]) {
-    showToast(el.saveToast, `默认权限高于最高权限上限（${permissionModeLabel(draftSettings.permissionCeiling)}），派单时将被降级`);
-  }
-  settingsRevision += 1;
-  syncSettingsUi();
-});
-
-el.permissionCeilingSelect.addEventListener("change", () => {
-  draftSettings.permissionCeiling = safePermissionMode(el.permissionCeilingSelect.value);
-  const clamped = PERMISSION_RANK[draftSettings.permissionMode] > PERMISSION_RANK[draftSettings.permissionCeiling];
-  if (clamped) draftSettings.permissionMode = draftSettings.permissionCeiling;
-  settingsRevision += 1;
-  syncSettingsUi();
-  if (clamped) showToast(el.saveToast, "默认权限已同步钳位到最高权限上限");
-});
-
-el.btnSaveSettings.addEventListener("click", async () => {
-  const model = draftSettings.model.trim();
-  const savingRevision = settingsRevision;
-  el.btnSaveSettings.disabled = true;
+el.creditsStrip.addEventListener("click", async () => {
+  if (el.creditsStrip.disabled) return;
+  el.creditsStrip.disabled = true;
+  el.creditsStrip.classList.add("busy");
   try {
-    const res = await mutateSnapshot("app_update_settings", {
+    const res = await mutateSnapshot("app_refresh_credits", {
       ...scopeArgs(),
-      model,
-      reasoning_effort: draftSettings.reasoningEffort,
-      permission_mode: draftSettings.permissionMode,
-      permission_ceiling: draftSettings.permissionCeiling,
       ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
-    }, (result) => {
-      if (!result.isError && settingsRevision === savingRevision) savedRevision = savingRevision;
     });
-
     if (!res) return;
     if (res.isError) {
-      showToast(el.saveToast, "保存失败", true);
-      return;
+      showToast(el.markdownStatus, res.content?.[0]?.text || "刷新积分失败", true);
+    } else {
+      const c = res.structuredContent?.credits;
+      showToast(
+        el.markdownStatus,
+        c?.status === "available"
+          ? `积分已更新：今日 ${fmtCredits(c.todayCredits)} · 7日 ${fmtCredits(c.weekCredits)}`
+          : (c?.error || "本地积分账本暂不可用"),
+        c?.status !== "available"
+      );
     }
-    showToast(el.saveToast, "已保存，下一单生效");
   } catch (e) {
-    showToast(el.saveToast, `保存失败: ${String(e)}`, true);
+    showToast(el.markdownStatus, `刷新积分失败: ${String(e)}`, true);
   } finally {
-    el.btnSaveSettings.disabled = false;
+    el.creditsStrip.disabled = false;
+    el.creditsStrip.classList.remove("busy");
   }
+});
+
+el.effortSeg.addEventListener("click", (event) => {
+  const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-effort]");
+  if (!btn || btn.disabled) return;
+  const next = btn.dataset.effort ?? "";
+  if (next === draftSettings.reasoningEffort) return;
+  draftSettings.reasoningEffort = next;
+  void saveDraftSettings();
+});
+
+el.permissionModeSeg.addEventListener("click", (event) => {
+  const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-permission-mode]");
+  if (!btn || btn.disabled) return;
+  const next = safePermissionMode(btn.dataset.permissionMode);
+  if (next === draftSettings.permissionMode) return;
+  draftSettings.permissionMode = next;
+  void saveDraftSettings();
+});
+
+el.permissionCeilingSeg.addEventListener("click", (event) => {
+  const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-permission-ceiling]");
+  if (!btn || btn.disabled) return;
+  const next = safePermissionMode(btn.dataset.permissionCeiling);
+  if (next === draftSettings.permissionCeiling) return;
+  draftSettings.permissionCeiling = next;
+  const clamped = PERMISSION_RANK[draftSettings.permissionMode] > PERMISSION_RANK[next];
+  if (clamped) draftSettings.permissionMode = next;
+  void saveDraftSettings(clamped ? "已保存（默认权限已同步钳位到上限）" : "已保存，下一单生效");
 });
 
 for (const button of markdownButtons) {
@@ -1597,6 +1798,7 @@ app.onhostcontextchanged = (ctx) => {
 
 async function init() {
   renderVersion(null);
+  renderCredits(null);
   await app.connect();
   applyHostTheme(app.getHostContext());
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;

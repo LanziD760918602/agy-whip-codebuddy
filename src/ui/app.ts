@@ -33,7 +33,7 @@ const PERMISSION_MODE_TIPS: Record<PermissionMode, string> = {
   bypassPermissions: "跳过常规权限弹窗，保留 CLI HIGH/CRITICAL 防护（bypassPermissions）",
 };
 const RECENT_MODELS_KEY = "cb-overseer:recent-models";
-const MAX_RECENT_MODELS = 3;
+const MAX_RECENT_MODELS = 5;
 function safePermissionMode(value: unknown): PermissionMode {
   return PERMISSION_MODES.includes(value as PermissionMode) ? (value as PermissionMode) : "auto";
 }
@@ -300,6 +300,8 @@ const el = {
   modelDropdown: document.getElementById("model-dropdown")!,
   modelSearch: document.getElementById("model-search") as HTMLInputElement,
   modelList: document.getElementById("model-list")!,
+  modelRecentPane: document.getElementById("model-recent-pane")!,
+  modelRecentList: document.getElementById("model-recent-list")!,
   effortSeg: document.getElementById("effort-seg")!,
   permissionModeSeg: document.getElementById("permission-mode-seg")!,
   permissionCeilingSeg: document.getElementById("permission-ceiling-seg")!,
@@ -523,14 +525,13 @@ function renderModelList() {
     .map((id) => {
       const found = byId.get(id);
       if (found) return { ...found, label: found.name || shortModelName(found.id) };
-      return { id, name: shortModelName(id), custom: id.startsWith("custom-local:"), label: `${shortModelName(id)}（最近）` };
-    })
-    .filter(matches);
-  const recentSet = new Set(recentItems.map((m) => m.id));
+      return { id, name: shortModelName(id), custom: id.startsWith("custom-local:"), label: shortModelName(id) };
+    });
 
-  const official = models.filter((m) => !m.custom && !recentSet.has(m.id) && matches(m)).map((m) => ({ ...m, label: m.name || m.id }));
-  const local = models.filter((m) => m.custom && !recentSet.has(m.id) && matches(m)).map((m) => ({ ...m, label: m.name || shortModelName(m.id) }));
-  if (selected && !models.some((m) => m.id === selected) && !recentSet.has(selected)) {
+  // Keep official and local lists complete and immutable in order (allow overlap with recent pane).
+  const official = models.filter((m) => !m.custom && matches(m)).map((m) => ({ ...m, label: m.name || m.id }));
+  const local = models.filter((m) => m.custom && matches(m)).map((m) => ({ ...m, label: m.name || shortModelName(m.id) }));
+  if (selected && !models.some((m) => m.id === selected)) {
     const savedItem: ModelCatalogItem & { label: string } = {
       id: selected, name: `${shortModelName(selected)}（不在列表）`, custom: selected.startsWith("custom-local:"), label: `${shortModelName(selected)}（不在列表）`,
     };
@@ -560,9 +561,19 @@ function renderModelList() {
   const customRow = q && !exact
     ? `<button type="button" class="model-option model-custom-pick" data-custom-model="${escapeHtml(q)}">使用自定义模型：<code>${escapeHtml(q)}</code></button>`
     : "";
-  const body = defaultRow + renderGroup("最近使用", recentItems) + renderGroup("官方模型", official) + renderGroup("本地自定义模型", local) + customRow;
+  const body = defaultRow + renderGroup("官方模型", official) + renderGroup("本地自定义模型", local) + customRow;
   const html = body || `<div class="diff-empty">${catalog?.source === "unavailable" ? "模型列表读取失败，可点击「刷新模型」重试或直接输入自定义模型 ID。" : "模型列表尚未就绪，可点击「刷新模型」或输入自定义模型 ID。"}</div>`;
   setButtonList(el.modelList, html, "data-model-id");
+
+  const showRecent = !needle && recentItems.length > 0;
+  el.modelRecentPane.hidden = !showRecent;
+  if (showRecent) {
+    const recentHtml = recentItems.map((m) => `
+      <button type="button" class="model-option" data-model-id="${escapeHtml(m.id)}" data-selected="${m.id === selected}" aria-pressed="${m.id === selected}" title="${escapeHtml(m.id)}">
+        <span class="model-option-name">${escapeHtml(m.label)}</span>
+      </button>`).join("");
+    setButtonList(el.modelRecentList, recentHtml, "data-model-id");
+  }
 }
 
 function closeModelDropdown(restoreFocus = false) {
@@ -570,6 +581,8 @@ function closeModelDropdown(restoreFocus = false) {
   el.modelDropdown.hidden = true;
   el.modelTrigger.setAttribute("aria-expanded", "false");
   el.modelSearch.value = "";
+  el.modelList.scrollTop = 0;
+  el.modelRecentPane.scrollTop = 0;
   if (restoreFocus) el.modelTrigger.focus({ preventScroll: true });
 }
 
@@ -1449,10 +1462,15 @@ el.modelTrigger.addEventListener("click", () => {
   el.modelTrigger.setAttribute("aria-expanded", "true");
   el.modelSearch.value = "";
   renderModelList();
+  el.modelList.scrollTop = 0;
+  el.modelRecentPane.scrollTop = 0;
   el.modelSearch.focus();
 });
 
-el.modelSearch.addEventListener("input", () => renderModelList());
+el.modelSearch.addEventListener("input", () => {
+  renderModelList();
+  el.modelList.scrollTop = 0;
+});
 
 el.modelDropdown.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
@@ -1470,6 +1488,12 @@ el.modelList.addEventListener("click", (event) => {
   if (!btn || !el.modelList.contains(btn)) return;
   if (btn.dataset.customModel !== undefined) pickModel(btn.dataset.customModel);
   else if (btn.dataset.modelId !== undefined) pickModel(btn.dataset.modelId);
+});
+
+el.modelRecentList.addEventListener("click", (event) => {
+  const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("button");
+  if (!btn || !el.modelRecentList.contains(btn)) return;
+  if (btn.dataset.modelId !== undefined) pickModel(btn.dataset.modelId);
 });
 
 document.addEventListener("click", (event) => {

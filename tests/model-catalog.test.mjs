@@ -4,10 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  formatCreditRate,
   getCachedModelCatalog,
   loadCodebuddyModelCatalog,
   parseHelpModels,
   readCustomModelsMeta,
+  readOfficialCatalogMeta,
 } from "../src/codebuddy-models.mjs";
 
 function makeTempDir(t, prefix) {
@@ -63,6 +65,65 @@ test("readCustomModelsMeta strictly whitelists fields and drops secrets", (t) =>
   assert.deepEqual(readCustomModelsMeta(path.join(configDir, "missing-dir")), []);
   fs.writeFileSync(path.join(configDir, "models.json"), "{bad json", "utf8");
   assert.deepEqual(readCustomModelsMeta(configDir), []);
+});
+
+test("formatCreditRate and readOfficialCatalogMeta enrich official names/credits safely", (t) => {
+  assert.equal(formatCreditRate("x0.10 credits"), "x0.10");
+  assert.equal(formatCreditRate("x0.00 credits"), "免费");
+  assert.equal(formatCreditRate("x1.62"), "x1.62");
+  assert.equal(formatCreditRate(""), undefined);
+
+  const configDir = makeTempDir(t, "cb-official-");
+  const storageDir = path.join(configDir, "local_storage");
+  fs.mkdirSync(storageDir, { recursive: true });
+  // Unrelated JSON file & corrupt file should be skipped safely.
+  fs.writeFileSync(path.join(storageDir, "entry_aaaa.info"), JSON.stringify({ productFeatures: {} }), "utf8");
+  fs.writeFileSync(path.join(storageDir, "entry_bbbb.info"), "{corrupt", "utf8");
+  fs.writeFileSync(path.join(storageDir, "entry_1111abcd.info"), JSON.stringify([
+    {
+      schemaVersion: 1,
+      ownerHash: "secret-owner-hash",
+      data: {
+        models: [
+          {
+            id: "kimi-k3-2",
+            name: "Kimi-K3",
+            vendor: "f",
+            credits: "x1.62",
+            maxInputTokens: 1000000,
+            descriptionZh: "前代模型",
+            apiKey: "should-never-leak",
+          },
+          {
+            id: "hy4.1-flash",
+            name: "Hy4.1 flash",
+            vendor: "j",
+            credits: "x0.00 credits",
+            maxInputTokens: 960000,
+          },
+        ],
+      },
+    },
+  ]), "utf8");
+
+  const meta = readOfficialCatalogMeta(configDir);
+  assert.equal(meta.length, 2);
+  assert.deepEqual(meta[0], {
+    id: "kimi-k3-2",
+    name: "Kimi-K3",
+    credits: "x1.62",
+    contextWindow: 1000000,
+    descriptionZh: "前代模型",
+  });
+  assert.deepEqual(meta[1], {
+    id: "hy4.1-flash",
+    name: "Hy4.1 flash",
+    credits: "免费",
+    contextWindow: 960000,
+  });
+  const serialized = JSON.stringify(meta);
+  assert.equal(serialized.includes("should-never-leak"), false);
+  assert.equal(serialized.includes("secret-owner-hash"), false);
 });
 
 test("loadCodebuddyModelCatalog caches, dedupes inflight calls, force-refreshes and degrades safely", async (t) => {

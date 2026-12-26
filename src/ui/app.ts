@@ -33,7 +33,7 @@ const PERMISSION_MODE_TIPS: Record<PermissionMode, string> = {
   bypassPermissions: "跳过常规权限弹窗，保留 CLI HIGH/CRITICAL 防护（bypassPermissions）",
 };
 const RECENT_MODELS_KEY = "cb-overseer:recent-models";
-const MAX_RECENT_MODELS = 5;
+const MAX_RECENT_MODELS = 4;
 function safePermissionMode(value: unknown): PermissionMode {
   return PERMISSION_MODES.includes(value as PermissionMode) ? (value as PermissionMode) : "auto";
 }
@@ -138,8 +138,10 @@ interface ModelCatalogItem {
   id: string;
   name: string;
   custom: boolean;
+  credits?: string;
   contextWindow?: number;
   defaultEffort?: string;
+  descriptionZh?: string;
 }
 
 interface ModelCatalog {
@@ -463,11 +465,34 @@ function shortModelName(id: string): string {
   return id.replace(/^custom-local:/, "");
 }
 
+function catalogModelById(id: string): ModelCatalogItem | undefined {
+  if (!id) return undefined;
+  return currentSnapshot?.modelCatalog?.models?.find((m) => m.id === id);
+}
+
+function displayModelName(id: string): string {
+  if (!id) return "";
+  const found = catalogModelById(id);
+  return found?.name || shortModelName(id);
+}
+
+function modelOptionTitle(m: ModelCatalogItem): string {
+  const head = [
+    m.id,
+    m.credits,
+    m.contextWindow && m.contextWindow > 0 ? `${Math.round(m.contextWindow / 1000)}k` : "",
+  ].filter(Boolean).join(" · ");
+  return m.descriptionZh ? `${head}\n${m.descriptionZh}` : head;
+}
+
 function syncSettingsUi() {
   el.inputModel.value = draftSettings.model;
-  const triggerText = draftSettings.model ? shortModelName(draftSettings.model) : "跟随 CLI 默认";
+  const activeCatalogModel = catalogModelById(draftSettings.model);
+  const triggerText = draftSettings.model ? displayModelName(draftSettings.model) : "跟随 CLI 默认";
   el.modelTriggerText.textContent = triggerText;
-  el.modelTrigger.title = draftSettings.model || "跟随 CodeBuddy CLI 默认模型";
+  el.modelTrigger.title = activeCatalogModel
+    ? modelOptionTitle(activeCatalogModel)
+    : (draftSettings.model || "跟随 CodeBuddy CLI 默认模型");
 
   el.effortSeg.querySelectorAll<HTMLButtonElement>("button[data-effort]").forEach((btn) => {
     const active = (btn.dataset.effort ?? "") === draftSettings.reasoningEffort;
@@ -495,7 +520,7 @@ function syncSettingsUi() {
     btn.setAttribute("aria-pressed", String(active));
   });
 
-  const summaryText = `${draftSettings.model ? shortModelName(draftSettings.model) : "默认模型"} · ${draftSettings.reasoningEffort || "默认强度"} · ${permissionModeLabel(draftSettings.permissionMode)}`;
+  const summaryText = `${draftSettings.model ? displayModelName(draftSettings.model) : "默认模型"} · ${draftSettings.reasoningEffort || "默认强度"} · ${permissionModeLabel(draftSettings.permissionMode)}`;
   el.settingsSummary.textContent = summaryText;
   el.settingsSummary.title = summaryText;
   renderModelList();
@@ -503,8 +528,12 @@ function syncSettingsUi() {
 
 function modelMetaHtml(model: ModelCatalogItem): string {
   const parts: string[] = [];
-  if (model.contextWindow && model.contextWindow > 0) parts.push(`${Math.round(model.contextWindow / 1000)}k`);
-  if (model.defaultEffort) parts.push(model.defaultEffort);
+  if (model.credits) {
+    parts.push(model.credits);
+  } else {
+    if (model.contextWindow && model.contextWindow > 0) parts.push(`${Math.round(model.contextWindow / 1000)}k`);
+    if (model.defaultEffort) parts.push(model.defaultEffort);
+  }
   return parts.map((part) => `<span>${escapeHtml(part)}</span>`).join("");
 }
 
@@ -546,7 +575,7 @@ function renderModelList() {
   const renderGroup = (title: string, items: Array<ModelCatalogItem & { label: string }>) => {
     if (!items.length) return "";
     const rows = items.map((m) => `
-      <button type="button" class="model-option" role="option" data-model-id="${escapeHtml(m.id)}" data-selected="${m.id === selected}" aria-selected="${m.id === selected}" title="${escapeHtml(m.id)}">
+      <button type="button" class="model-option" role="option" data-model-id="${escapeHtml(m.id)}" data-selected="${m.id === selected}" aria-selected="${m.id === selected}" title="${escapeHtml(modelOptionTitle(m))}">
         <span class="model-option-name">${escapeHtml(m.label)}</span>
         <span class="model-meta">${modelMetaHtml(m)}</span>
       </button>`).join("");
@@ -569,7 +598,7 @@ function renderModelList() {
   el.modelRecentPane.hidden = !showRecent;
   if (showRecent) {
     const recentHtml = recentItems.map((m) => `
-      <button type="button" class="model-option" data-model-id="${escapeHtml(m.id)}" data-selected="${m.id === selected}" aria-pressed="${m.id === selected}" title="${escapeHtml(m.id)}">
+      <button type="button" class="model-option" data-model-id="${escapeHtml(m.id)}" data-selected="${m.id === selected}" aria-pressed="${m.id === selected}" title="${escapeHtml(modelOptionTitle(m))}">
         <span class="model-option-name">${escapeHtml(m.label)}</span>
       </button>`).join("");
     setButtonList(el.modelRecentList, recentHtml, "data-model-id");
@@ -828,6 +857,11 @@ function renderVersion(snap: Snapshot | null) {
 }
 
 function renderCredits(snap: Snapshot | null) {
+  if (snap && !snap.credits) {
+    el.creditsText.textContent = "插件后端待重载";
+    el.creditsStrip.title = "后台 MCP 进程仍为旧版本，请在插件管理关闭再开启 agy-whip-codebuddy 或重载 Antigravity 窗口以启用积分统计";
+    return;
+  }
   const c = snap?.credits;
   if (!c || c.status === "loading") {
     el.creditsText.textContent = "积分统计中…";
@@ -1552,7 +1586,15 @@ el.creditsStrip.addEventListener("click", async () => {
       );
     }
   } catch (e) {
-    showToast(el.markdownStatus, `刷新积分失败: ${String(e)}`, true);
+    const raw = String(e);
+    const staleServer = /app_refresh_credits.*not found|not found.*app_refresh_credits/i.test(raw);
+    showToast(
+      el.markdownStatus,
+      staleServer
+        ? "后端 MCP 服务尚未重载，请在插件管理关闭再开启 agy-whip-codebuddy 或重载窗口"
+        : `刷新积分失败: ${raw}`,
+      true,
+    );
   } finally {
     el.creditsStrip.disabled = false;
     el.creditsStrip.classList.remove("busy");

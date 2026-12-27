@@ -56,6 +56,55 @@ const updateChecker = createUpdateChecker({
   repoSlug: parseGithubRepoSlug(PKG_MANIFEST.repository),
 });
 const RECONCILE_INTERVAL_MS = 4_000;
+const RECENT_SESSION_ACTIVITY_TTL_MS = 60_000;
+const recentSessionActivities = new Map();
+
+function pruneSessionActivities(nowMs = Date.now()) {
+  for (const [sid, entry] of recentSessionActivities.entries()) {
+    if (nowMs - entry.atMs > RECENT_SESSION_ACTIVITY_TTL_MS) {
+      recentSessionActivities.delete(sid);
+    }
+  }
+}
+
+function recordSessionActivity(sessionId, action, jobId) {
+  if (typeof sessionId !== "string" || !sessionId.trim()) return;
+  const nowMs = Date.now();
+  pruneSessionActivities(nowMs);
+  recentSessionActivities.set(sessionId, {
+    sessionId,
+    action,
+    atMs: nowMs,
+    ...(jobId ? { jobId } : {}),
+  });
+}
+
+function computeSuggestedSession(sessions, allJobs, nowMs = Date.now()) {
+  const runningSessions = sessions.filter((s) => s.runningCount > 0);
+  if (runningSessions.length === 1) {
+    const targetSid = runningSessions[0].sessionId;
+    const runningJob = [...allJobs]
+      .filter((job) => job.sessionId === targetSid && job.status === "running")
+      .sort(compareActivity)[0];
+    return {
+      sessionId: targetSid,
+      reason: "unique_running",
+      ...(runningJob?.jobId ? { jobId: runningJob.jobId } : {}),
+    };
+  }
+  if (runningSessions.length > 1) return null;
+
+  pruneSessionActivities(nowMs);
+  if (recentSessionActivities.size === 1) {
+    const [entry] = recentSessionActivities.values();
+    return {
+      sessionId: entry.sessionId,
+      reason: "recent_activity",
+      ...(entry.jobId ? { jobId: entry.jobId } : {}),
+    };
+  }
+  return null;
+}
 
 let nextReconcileAt = 0;
 
@@ -199,9 +248,10 @@ function extractSessionId(explicitSessionId, extra) {
   }
   const meta = extra?._meta;
   const candidate =
-    meta?.conversationId ||
-    meta?.sessionId ||
     meta?.["com.google.antigravity/conversationId"] ||
+    meta?.conversationId ||
+    meta?.["com.google.antigravity/sessionId"] ||
+    meta?.sessionId ||
     extra?.sessionId;
   return typeof candidate === "string" && candidate.trim() ? candidate : undefined;
 }
@@ -251,7 +301,9 @@ function buildSessionDirectory(allJobs) {
   const sessions = new Map();
   for (const { sessionId, firstPinTitle, pinCount, messageCount, updatedAt } of
     listBoardSummaries(DATA_DIR, { includePinTitle: true })) {
-    sessions.set(sessionId, { sessionId, label: firstPinTitle, jobCount: 0, runningCount: 0, pinCount, messageCount, updatedAt });
+    sessions.set(sessionId, {
+      sessionId, label: firstPinTitle, workspaceLabel: "", jobCount: 0, runningCount: 0, pinCount, messageCount, updatedAt,
+    });
   }
 
   for (const job of [...allJobs].sort(compareActivity)) {
@@ -259,10 +311,16 @@ function buildSessionDirectory(allJobs) {
     if (!sessionId) continue;
     let session = sessions.get(sessionId);
     if (!session) {
-      session = { sessionId, label: "", jobCount: 0, runningCount: 0, pinCount: 0, messageCount: 0, updatedAt: job.updatedAt };
+      session = {
+        sessionId, label: "", workspaceLabel: "", jobCount: 0, runningCount: 0, pinCount: 0, messageCount: 0, updatedAt: job.updatedAt,
+      };
       sessions.set(sessionId, session);
     }
     if (!session.jobCount && job.title.trim()) session.label = job.title;
+    if (!session.workspaceLabel) {
+      const wsLabel = formatJobWorkspace(job, { includePaths: true })?.label;
+      if (wsLabel) session.workspaceLabel = wsLabel;
+    }
     session.jobCount += 1;
     if (job.status === "running") session.runningCount += 1;
     if (compareActivity(session, job) > 0) session.updatedAt = job.updatedAt;
@@ -271,6 +329,7 @@ function buildSessionDirectory(allJobs) {
   return [...sessions.values()].sort(compareActivity).slice(0, 30).map((session) => ({
     ...session,
     label: session.label || session.sessionId.slice(0, 12),
+    ...(session.workspaceLabel ? { workspaceLabel: session.workspaceLabel } : {}),
   }));
 }
 
@@ -311,17 +370,20 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
 
   const settings = store.refreshSettings();
   const health = cliHealth || currentCliHealth();
+  const sessions = buildSessionDirectory(allJobs);
+  const suggestedSession = sessionId ? null : computeSuggestedSession(sessions, allJobs);
   return {
     version: VERSION,
     engine: engineSnapshot(allJobs, health),
     cliHealth: health,
     activeSessionId: sessionId,
+    suggestedSession,
     scope: effectiveScope,
     counts: {
       session: sessionJobs.length,
       all: allJobs.length,
     },
-    sessions: buildSessionDirectory(allJobs),
+    sessions,
     settings,
     jobs: scopedJobs.slice(0, 40).map((job) => {
       const isCurrentSession = Boolean(sessionId && job.sessionId === sessionId);
@@ -536,6 +598,7 @@ server.registerTool(
   async (args, extra) => {
     const sid = extractSessionId(args.session_id, extra);
     assertConversationScope(sid, extra);
+    if (sid) recordSessionActivity(sid, "monitor", args.job_id);
     const snap = buildCompactSnapshot(args.job_id, sid);
     const s = snap.settings;
     const summary = `CodeBuddy 监工面板已刷新 | 默认配置: ${s.model || "跟随 CodeBuddy 默认模型"} (effort=${s.reasoningEffort || "默认"}${s.contextWindow ? `, ctx=${s.contextWindow}` : ""}, 权限=${s.permissionMode}, 上限=${s.permissionCeiling}) | 本会话任务: ${snap.counts.session} / 全部: ${snap.counts.all} (施工中: ${snap.engine.runningJobs})`;
@@ -688,6 +751,7 @@ server.registerTool(
     }
 
     const launchFailed = launchRunner(job);
+    recordSessionActivity(sid, "dispatch", jobId);
     if (!launchFailed && waitSec > 0) await store.waitForTurnCompletion(jobId, 0, waitSec);
 
     const extraNote = mergeNotes(downgraded ? PERMISSION_DOWNGRADE_NOTE(effectivePermissionMode) : "", modelNote, ...fallbackNotes);
@@ -831,6 +895,7 @@ server.registerTool(
 
     const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
     const launchFailed = launchRunner(job);
+    recordSessionActivity(job.sessionId || sid, "whip", job.jobId);
     if (!launchFailed && waitSec > 0) await store.waitForTurnCompletion(job.jobId, nextWhip, waitSec);
 
     const extraNote = mergeNotes(downgraded ? PERMISSION_DOWNGRADE_NOTE(job.permissionMode) : "", modelNote, ...fallbackNotes);
@@ -1027,6 +1092,7 @@ server.registerTool("board_post", {
 }, ({ session_id, from = "overseer", ...message }, extra) => {
   assertConversationScope(session_id, extra);
   const { seq } = postBoardMessage(DATA_DIR, session_id, { ...message, from });
+  recordSessionActivity(session_id, "board_post");
   return textResult(JSON.stringify({ seq }));
 });
 
@@ -1036,6 +1102,7 @@ server.registerTool("board_pin", {
 }, ({ session_id, ...pin }, extra) => {
   assertConversationScope(session_id, extra);
   const { key } = upsertBoardPin(DATA_DIR, session_id, { ...pin, updatedBy: "overseer" });
+  recordSessionActivity(session_id, "board_pin");
   return textResult(JSON.stringify({ key }));
 });
 

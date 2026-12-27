@@ -168,9 +168,18 @@ interface BoardData {
 interface SessionSummary {
   sessionId: string;
   label: string;
+  workspaceLabel?: string;
   jobCount: number;
+  runningCount?: number;
   pinCount: number;
   messageCount: number;
+  updatedAt?: string;
+}
+
+interface SuggestedSession {
+  sessionId: string;
+  reason: "unique_running" | "recent_activity";
+  jobId?: string;
 }
 
 interface UpdateView {
@@ -198,6 +207,7 @@ interface Snapshot {
   engine: { state: string; cliStatus?: CliHealth["status"]; runningJobs: number; lastError?: string };
   cliHealth?: CliHealth;
   activeSessionId?: string;
+  suggestedSession?: SuggestedSession | null;
   scope?: "session" | "all";
   counts?: { session: number; all: number };
   settings: Settings;
@@ -868,10 +878,63 @@ function updateScopeUi(counts?: { session: number; all: number }) {
   });
 }
 
+function fmtRelativeTime(iso?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return "";
+  const diffSec = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (diffSec < 60) return "刚刚";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86_400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return `${Math.floor(diffSec / 86_400)} 天前`;
+}
+
+function extractHostContextSessionId(ctx?: Record<string, unknown> | null): string | null {
+  if (!ctx || typeof ctx !== "object") return null;
+  const candidate =
+    ctx["com.google.antigravity/conversationId"] ??
+    ctx.conversationId ??
+    ctx["com.google.antigravity/sessionId"] ??
+    ctx.sessionId;
+  return typeof candidate === "string" && candidate.trim() ? candidate.trim() : null;
+}
+
+function renderUnboundMarkup(notice: string): string {
+  if (!sessionDirectory.length) {
+    return `<div class="empty">${escapeHtml(notice)}</div>`;
+  }
+  const cards = sessionDirectory.slice(0, 6).map((s) => {
+    const running = (s.runningCount ?? 0) > 0;
+    const rightMeta = running
+      ? `<span class="badge running">施工中 · ${s.runningCount}</span>`
+      : `<span class="quick-session-time">${escapeHtml(fmtRelativeTime(s.updatedAt))}</span>`;
+    const wsBadge = s.workspaceLabel ? `<span class="badge meta">${escapeHtml(s.workspaceLabel)}</span>` : "";
+    return `
+      <button type="button" class="quick-session-item" data-pick-session="${escapeHtml(s.sessionId)}">
+        <div class="quick-session-top">
+          <span class="quick-session-label">${escapeHtml(s.label)}</span>
+          ${rightMeta}
+        </div>
+        <div class="quick-session-meta">
+          ${wsBadge}
+          <span>${s.jobCount} 任务 · ${s.pinCount + s.messageCount} 黑板</span>
+        </div>
+      </button>`;
+  }).join("");
+  return `
+    <div class="unbound-panel">
+      <div class="unbound-notice">${escapeHtml(notice)}</div>
+      <div class="quick-sessions">
+        <div class="quick-sessions-title">最近会话（点击一键绑定）</div>
+        ${cards}
+      </div>
+    </div>`;
+}
+
 function renderSessionPicker() {
-  const options = sessionDirectory.map(({ sessionId, label, jobCount, pinCount, messageCount }) => ({
+  const options = sessionDirectory.map(({ sessionId, label, workspaceLabel, jobCount, runningCount, pinCount, messageCount }) => ({
     id: sessionId,
-    text: `${label} · ${jobCount}任务 / ${pinCount + messageCount}黑板`,
+    text: `${runningCount ? "[施工中] " : ""}${label}${workspaceLabel ? ` · ${workspaceLabel}` : ""} · ${jobCount}任务 / ${pinCount + messageCount}黑板`,
   }));
   if (!boundSessionId) {
     options.unshift({ id: "", text: "选择会话（未绑定）..." });
@@ -949,9 +1012,14 @@ function renderBoard(snap: Snapshot | null) {
   el.boardUnbound.hidden = Boolean(board);
   el.boardBound.hidden = !board;
   if (!board) {
-    el.boardUnbound.textContent = boundSessionId
-      ? "正在加载当前会话的黑板…"
-      : UNBOUND_BOARD_NOTICE;
+    if (boundSessionId) {
+      el.boardUnbound.classList.add("empty");
+      el.boardUnbound.textContent = "正在加载当前会话的黑板…";
+      buttonMarkup.delete(el.boardUnbound);
+    } else {
+      el.boardUnbound.classList.remove("empty");
+      setButtonList(el.boardUnbound, renderUnboundMarkup(UNBOUND_BOARD_NOTICE), "data-pick-session");
+    }
     return;
   }
 
@@ -1207,13 +1275,15 @@ function renderSnapshot(snap: Snapshot) {
   if (snap.jobs.length === 0) {
     renderedJobId = null;
     renderedJobWhipCount = null;
-    const emptyMsg =
-      viewScope === "session"
-        ? boundSessionId
+    if (viewScope === "session" && !boundSessionId) {
+      setButtonList(el.jobsList, renderUnboundMarkup(UNBOUND_JOBS_NOTICE), "data-pick-session");
+    } else {
+      const emptyMsg =
+        viewScope === "session"
           ? "当前会话暂无派活记录。在对话里说「让 CodeBuddy 做 xxx」即可派发，或切到「全部历史」查看以往任务。"
-          : UNBOUND_JOBS_NOTICE
-        : "暂无派活记录。在对话里说「让 CodeBuddy 做 xxx」即可派发。";
-    setButtonList(el.jobsList, `<div class="empty">${emptyMsg}</div>`, "data-job-id");
+          : "暂无派活记录。在对话里说「让 CodeBuddy 做 xxx」即可派发。";
+      setButtonList(el.jobsList, `<div class="empty">${emptyMsg}</div>`, "data-job-id");
+    }
     el.detailCard.style.display = "none";
     return;
   }
@@ -1635,6 +1705,17 @@ async function fetchSnapshot(refreshGit = false) {
       void fetchSnapshot(false);
       return;
     }
+    // Auto-bind to a unique running or recently active session when no explicit host conversation ID was provided.
+    if (!boundSessionId && !requestedSessionId && snap.suggestedSession?.sessionId) {
+      const suggested = snap.suggestedSession;
+      resetSessionBinding(suggested.sessionId, suggested.jobId ?? null);
+      showToast(
+        el.markdownStatus,
+        suggested.reason === "unique_running" ? "已自动绑定当前运行中的会话" : "已自动绑定近期活跃会话",
+      );
+      void fetchSnapshot(false);
+      return;
+    }
     applySnapshot(reqSeq, snap);
     nextMs = snap.engine.runningJobs > 0 || (activeView === "board" && boundSessionId) ? 1500 : 4500;
   } catch {
@@ -1690,6 +1771,15 @@ el.sessionSelect.addEventListener("change", () => {
   resetSessionBinding(sessionId);
   void fetchSnapshot(false);
 });
+for (const container of [el.jobsList, el.boardUnbound]) {
+  container.addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-pick-session]");
+    const sid = button?.dataset.pickSession;
+    if (!sid || sid === boundSessionId) return;
+    resetSessionBinding(sid);
+    void fetchSnapshot(false);
+  });
+}
 el.boardComposer.addEventListener("submit", (event) => {
   event.preventDefault();
   const draft = el.boardBody.value;
@@ -2152,6 +2242,11 @@ app.ontoolresult = (result) => {
 
 app.onhostcontextchanged = (ctx) => {
   applyHostTheme(ctx);
+  const hostSid = extractHostContextSessionId(ctx as Record<string, unknown> | null);
+  if (hostSid && hostSid !== boundSessionId) {
+    resetSessionBinding(hostSid);
+    if (initialized) void fetchSnapshot(false);
+  }
 };
 
 async function copyOnboardingCommand(text: string): Promise<boolean> {
@@ -2258,7 +2353,12 @@ async function init() {
     el.engineError.textContent = `连接宿主失败：${error instanceof Error ? error.message : String(error)}`;
     return;
   }
-  applyHostTheme(app.getHostContext());
+  const hostCtx = app.getHostContext();
+  applyHostTheme(hostCtx);
+  const hostSid = extractHostContextSessionId(hostCtx as Record<string, unknown> | null);
+  if (hostSid && !boundSessionId) {
+    resetSessionBinding(hostSid);
+  }
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
   canSendMessage = Boolean(caps && (caps.message || caps.sendMessage));
   initialized = true;

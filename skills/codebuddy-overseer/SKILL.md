@@ -27,7 +27,7 @@ explicitly requested CodeBuddy / WorkBuddy Code CLI.
 
 - 打开面板、派单、查询时都传当前 Antigravity 会话 ID（`<user_information>` 里的 `Conversation ID`）作为 `session_id`，保证侧边栏与黑板按当前会话隔离。
 - `open_codebuddy_monitor`：打开或刷新侧边栏「CodeBuddy 监工」面板。入参 `session_id`、可选 `job_id`、可选 `include_models`（仅需选模或多模型分派时传 `true` 获取紧凑模型清单，日常省略）。
-  - 首次准备派单前建议先调用一次 `open_codebuddy_monitor(session_id=<Conversation ID>)` 绑定侧边栏面板；用户想看实时进度时也调它。
+  - 首次准备派单前、或在旧对话恢复查看进度时，建议先调用一次 `open_codebuddy_monitor(session_id=<Conversation ID>)` 精确绑定侧边栏面板；用户想看实时进度时也调它。
 - `codebuddy_dispatch`：新起一个 CodeBuddy 任务。入参：
   - `prompt`（必填，结构化任务书）、`session_id`（必填，当前 Conversation ID）、`cwd`（**必填绝对路径**，按下方「Workspace Selection Rules」传入，严禁省略或传相对路径）
   - `title`、`agent_name`（角色名）、`enable_board`（默认 true）

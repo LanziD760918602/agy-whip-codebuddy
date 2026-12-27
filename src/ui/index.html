@@ -506,6 +506,76 @@
       border-radius: var(--radius-md);
     }
 
+    .unbound-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 16px 14px;
+      background: var(--canvas);
+      border-radius: var(--radius-md);
+      text-align: left;
+    }
+    .unbound-notice {
+      font-size: 12px;
+      color: var(--ink-3);
+      line-height: 1.5;
+    }
+    .quick-sessions {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .quick-sessions-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-2);
+    }
+    .quick-session-item {
+      width: 100%;
+      text-align: left;
+      padding: 9px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      box-shadow: var(--shadow-chip);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .quick-session-item:hover:not(:disabled) {
+      background: var(--accent-soft);
+      box-shadow: inset 0 0 0 1px var(--accent-ring);
+    }
+    .quick-session-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+    }
+    .quick-session-label {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink-1);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .quick-session-time {
+      font-size: 11px;
+      color: var(--ink-3);
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+    }
+    .quick-session-meta {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--ink-3);
+    }
+
     .job-item {
       width: 100%;
       text-align: left;
@@ -1525,7 +1595,7 @@
     </div>
 
     <section id="board-view" class="main-view" aria-label="协作黑板" hidden>
-      <p class="surface empty" id="board-unbound">可在上方下拉框选择会话，查看或留言到该会话的独立黑板。也可在对话中让代理派发任务或刷新监工来绑定。</p>
+      <div class="surface empty" id="board-unbound">可在上方下拉框选择会话，查看或留言到该会话的独立黑板。也可在对话中让代理派发任务或刷新监工来绑定。</div>
       <div class="board-stack" id="board-bound" hidden>
         <section class="surface">
           <div class="section-head">

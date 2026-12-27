@@ -1,6 +1,6 @@
 {
   "name": "codebuddy-overseer",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Antigravity native overseer plugin for local CodeBuddy Code CLI (codebuddy -p) with sidebar monitor and blackboard.",
   "author": "LanziD",
   "license": "MIT",

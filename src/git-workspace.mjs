@@ -56,9 +56,10 @@ async function prepareWorktree(job, { worktreesDir, onEvent, onPersist, isCancel
   };
 
   if (cancelled()) return;
-  if (job.permissionMode === "read-only") return skip("已跳过独立 worktree（只读权限）");
+  if (job.permissionMode === "read-only" && !job.pinnedBase) return skip("已跳过独立 worktree（只读权限）");
   const top = await runGit(job.cwd, ["rev-parse", "--show-toplevel"]);
   if (cancelled()) return;
+  if (!top && job.pinnedBase) throw Error("批次仓库不可用，禁止回退到直接写入");
   if (!top) return skip("已跳过独立 worktree（当前目录不是 Git 工作区）");
   if (typeof job.jobId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(job.jobId)) throw new Error("Invalid job ID.");
 
@@ -79,7 +80,7 @@ async function prepareWorktree(job, { worktreesDir, onEvent, onPersist, isCancel
       Object.assign(job, previous);
       return;
     }
-    await worktreeGit(job.originRepoRoot, ["worktree", "add", "--detach", job.worktreePath, "HEAD"]);
+    await worktreeGit(job.originRepoRoot, ["worktree", "add", "--detach", job.worktreePath, job.pinnedBase || "HEAD"]);
     job.cwd = job.worktreePath;
     if (!cancelled()) job.worktreeBase = (await runGit(job.cwd, ["rev-parse", "HEAD"]))?.trim();
     await report("已创建独立 worktree · " + job.worktreePath);

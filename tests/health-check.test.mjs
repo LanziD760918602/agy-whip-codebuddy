@@ -94,13 +94,13 @@ test("health: installed but not_logged_in, and binaryHint/reason never leak abso
   assert.ok(h.reason);
   assertNoLeak(h, sb.root, "alice-private-xyz", jsFile);
 
-  // Windows PATH fallback via codebuddy.cmd reports bare basename only.
+  // Windows PATH fallback via codebuddy.exe reports bare basename only.
   resetCodebuddyHealthForTest();
-  const cmdFile = path.join(sb.binDir, "codebuddy.cmd");
+  const cmdFile = path.join(sb.binDir, "codebuddy.exe");
   fs.writeFileSync(cmdFile, "@echo off\r\n", "utf8");
   const viaPath = await loadCodebuddyHealth({ env: sb.env, platform: "win32", configDir: sb.configDir, force: true });
   assert.equal(viaPath.installed, true);
-  assert.equal(viaPath.binaryHint, "codebuddy.cmd");
+  assert.equal(viaPath.binaryHint, "codebuddy.exe");
   assertNoLeak(h, sb.root, sb.binDir);
   assertNoLeak(viaPath, sb.root, sb.binDir);
 

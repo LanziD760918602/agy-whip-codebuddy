@@ -1,3 +1,4 @@
+import * as panel from "./host.ts";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "./mcp-app-client.ts";
 import { DIFF_TRUNCATION_PREFIX, fileStatusClass, LIVE_DIFF_HEADER, renderDiff } from "./diff.ts";
 import { escapeHtml } from "./html.ts";
@@ -81,6 +82,7 @@ interface JobWorkspace {
 
 interface JobSummary {
   jobId: string;
+  batchId?:string;
   sessionId?: string;
   agentName: string;
   worktreePath?: string;
@@ -176,12 +178,6 @@ interface SessionSummary {
   updatedAt?: string;
 }
 
-interface SuggestedSession {
-  sessionId: string;
-  reason: "unique_running" | "recent_activity";
-  jobId?: string;
-}
-
 interface UpdateView {
   currentVersion: string;
   latestVersion: string | null;
@@ -203,11 +199,13 @@ interface CliHealth {
 }
 
 interface Snapshot {
+  batch?: {batch_id:string;phase:string;tasks:Array<{role:string;state:string;job?:string;waiting:string[];reason?:string}>};
   version?: string;
   engine: { state: string; cliStatus?: CliHealth["status"]; runningJobs: number; lastError?: string };
   cliHealth?: CliHealth;
   activeSessionId?: string;
-  suggestedSession?: SuggestedSession | null;
+  threadLocked?: boolean;
+  suggestedSession?: {sessionId:string;jobId?:string} | null;
   scope?: "session" | "all";
   counts?: { session: number; all: number };
   settings: Settings;
@@ -223,7 +221,7 @@ interface Snapshot {
 
 const ALLOWED_STATUS_CLASS = new Set<JobStatus>(["running", "completed", "failed", "aborted"]);
 const BOARD_TYPES = new Set<BoardMessageType>(["note", "contract", "question", "blocker", "handoff", "review"]);
-const UNBOUND_JOBS_NOTICE = "当前面板尚未绑定到具体会话。可在上方下拉框选择会话，或在对话中派发新任务后自动绑定。";
+const UNBOUND_JOBS_NOTICE = "当前面板尚未绑定到具体会话。请在上方选择会话，或从当前对话打开监工。";
 const UNBOUND_BOARD_NOTICE = "可在上方下拉框选择会话，查看或留言到该会话的独立黑板。也可在对话中让代理派发任务或刷新监工来绑定。";
 
 const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.0.0";
@@ -771,7 +769,7 @@ function closeModelDropdown(restoreFocus = false) {
   if (restoreFocus) el.modelTrigger.focus({ preventScroll: true });
 }
 
-async function saveDraftSettings(successMsg = "已保存，下一单生效") {
+async function saveDraftSettings(successMsg = "已保存，下一单生效", changeCeiling = false) {
   const savingRevision = ++settingsRevision;
   const payload = {
     ...scopeArgs(),
@@ -779,7 +777,7 @@ async function saveDraftSettings(successMsg = "已保存，下一单生效") {
     reasoning_effort: draftSettings.reasoningEffort,
     context_window: (draftSettings.contextWindow || "").trim(),
     permission_mode: draftSettings.permissionMode,
-    permission_ceiling: draftSettings.permissionCeiling,
+    ...(changeCeiling ? { permission_ceiling: draftSettings.permissionCeiling, expected_revision: currentSnapshot?.settings.revision } : {}),
     ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
   };
   syncSettingsUi();
@@ -891,11 +889,7 @@ function fmtRelativeTime(iso?: string): string {
 
 function extractHostContextSessionId(ctx?: Record<string, unknown> | null): string | null {
   if (!ctx || typeof ctx !== "object") return null;
-  const candidate =
-    ctx["com.google.antigravity/conversationId"] ??
-    ctx.conversationId ??
-    ctx["com.google.antigravity/sessionId"] ??
-    ctx.sessionId;
+  const candidate = panel.session(ctx);
   return typeof candidate === "string" && candidate.trim() ? candidate.trim() : null;
 }
 
@@ -966,7 +960,8 @@ function jobActionArgs(jobId: string): Record<string, string> {
 }
 
 function updateClearHistoryButton() {
-  el.btnClearHistory.disabled = clearingHistory || scopePending ||
+  el.btnClearHistory.title = "仅清除当前会话已结束且无工作树的任务";
+  el.btnClearHistory.disabled = !boundSessionId || clearingHistory || scopePending ||
     !currentSnapshot?.jobs.some((j) =>
       j.canDelete ?? (j.status !== "running" && !j.worktreePath && j.workspace?.kind !== "worktree")
     );
@@ -1118,7 +1113,7 @@ function renderCredits(snap: Snapshot | null) {
   if (snap && !snap.credits) {
     showMessage(
       "插件后端待重载",
-      "后台 MCP 进程仍为旧版本，请在插件管理关闭再开启 agy-whip-codebuddy 或重载 Antigravity 窗口以启用积分统计",
+      "后台 MCP 进程仍为旧版本，请在插件管理关闭再开启 CodeBuddy 监工 或重载窗口以启用积分统计",
     );
     return;
   }
@@ -1232,7 +1227,80 @@ function renderDetailWorkspace(workspace?: JobWorkspace, switchedJob = false) {
   el.detailWorkspace.title = workspace.copyPath ? `${workspace.copyPath}\n点击复制路径` : "";
 }
 
+const team = document.getElementById("team")!;
+const stopTeam = document.getElementById("stop-team") as HTMLButtonElement;
+const roleStates:Record<string,string> = {ready:"待派发",running:"执行中",waiting:"等待派发",review:"待验收",accepted:"已验收",uncertain:"需核对",failed:"失败",blocked:"阻塞",aborted:"已中止"};
+const teamNote = document.getElementById("team-note")!;
+const teamId = document.getElementById("team-id")!;
+let stoppingBatch: { sid: string; id: string } | null = null;
+
+function isStopping(batch?: Snapshot["batch"]) {
+  return Boolean(batch && boundSessionId && stoppingBatch?.sid === boundSessionId && stoppingBatch.id === batch.batch_id);
+}
+
+function sessionBatch(snap: Snapshot | null) {
+  if (scopePending || viewScope !== "session" || !boundSessionId || snap?.activeSessionId !== boundSessionId) return;
+  return snap.batch;
+}
+
+function renderTeam(batch?: Snapshot["batch"]) {
+  team.hidden = !batch;
+  const busy = isStopping(batch);
+  stopTeam.disabled = !batch || busy;
+  if (!batch || teamId.textContent !== batch.batch_id) {
+    teamNote.textContent = "";
+    teamId.textContent = batch?.batch_id ?? "";
+  }
+  if (!batch) {
+    document.getElementById("team-alert")!.textContent = "";
+    return;
+  }
+
+  const phases: Record<string,string> = {active:"协作中", testing:"待集成测试", stopping:"停止中", "check-integration":"需核对整合状态"};
+  const guidance: Record<string,string> = {
+    testing:"请运行集成测试并记录结果",
+    "check-integration":"请核对整合结果后再继续",
+    stopping:"请核对未结束的任务，必要时确认停止",
+  };
+  const issues: Record<string,string> = {blocked:"请排查阻塞原因", uncertain:"请核对任务记录", failed:"请检查失败日志"};
+  const summary = [phases[batch.phase] || batch.phase];
+  for (const state of ["accepted","running","waiting","review","ready","aborted"]) {
+    const count = batch.tasks.filter(t => t.state === state).length;
+    if (count) summary.push(roleStates[state] + " " + count + (state === "accepted" ? "/" + batch.tasks.length : ""));
+  }
+  document.getElementById("team-name")!.textContent = summary.join(" · ");
+  stopTeam.textContent = busy ? "停止中…" : batch.phase === "stopping" ? "确认停止" : "停止批次";
+  const alerts = guidance[batch.phase] ? [guidance[batch.phase]] : [];
+  for (const t of batch.tasks) {
+    if (issues[t.state]) {
+      alerts.push(`${t.role} · ${roleStates[t.state] || t.state} · ${t.reason || issues[t.state]}`);
+    }
+  }
+  document.getElementById("team-alert")!.textContent = alerts.join("\n");
+}
+
+stopTeam.onclick = async () => {
+  const sid = boundSessionId;
+  const id = sessionBatch(currentSnapshot)?.batch_id;
+  if (!sid || !id || stoppingBatch || stopTeam.disabled) return;
+  const sameBatch = () => sid === boundSessionId && sessionBatch(currentSnapshot)?.batch_id === id;
+  stoppingBatch = { sid, id };
+  teamNote.textContent = "";
+  renderTeam(sessionBatch(currentSnapshot));
+  try {
+    const result = await app.callServerTool({name:"app_stop_batch", arguments:{session_id:sid, batch_id:id}});
+    if (result.isError) throw Error("停止请求失败，请刷新核对");
+    if (sameBatch()) await fetchSnapshot(false);
+  } catch (e) {
+    if (sameBatch()) teamNote.textContent = String(e);
+  } finally {
+    if (stoppingBatch?.sid === sid && stoppingBatch.id === id) stoppingBatch = null;
+    renderTeam(sessionBatch(currentSnapshot));
+  }
+};
 function renderSnapshot(snap: Snapshot) {
+  const batch = sessionBatch(snap);
+  renderTeam(batch);
   if (viewScope === "all" && boundSessionId && !snap.activeSessionId && snap.counts && currentSnapshot?.counts) {
     snap = {
       ...snap,
@@ -1247,6 +1315,9 @@ function renderSnapshot(snap: Snapshot) {
   applyMarkdownSettings(snap.settings);
   syncMarkdownUi();
   sessionDirectory = snap.sessions;
+  el.sessionSelect.disabled = Boolean(snap.threadLocked);
+  const allTab = el.scopePills.querySelector<HTMLButtonElement>('[data-scope="all"]');
+  if (allTab) allTab.hidden = Boolean(snap.threadLocked);
   renderSessionPicker();
   renderBoard(snap);
 
@@ -1272,7 +1343,11 @@ function renderSnapshot(snap: Snapshot) {
     selectedJobId = snap.selectedJob?.jobId ?? null;
   }
 
-  if (snap.jobs.length === 0) {
+  const pendingRoles = batch
+    ? batch.tasks.filter(t => !t.job || !snap.jobs.some(j => j.jobId === t.job && j.sessionId === boundSessionId))
+    : [];
+
+  if (snap.jobs.length === 0 && pendingRoles.length === 0) {
     renderedJobId = null;
     renderedJobWhipCount = null;
     if (viewScope === "session" && !boundSessionId) {
@@ -1280,7 +1355,7 @@ function renderSnapshot(snap: Snapshot) {
     } else {
       const emptyMsg =
         viewScope === "session"
-          ? "当前会话暂无派活记录。在对话里说「让 CodeBuddy 做 xxx」即可派发，或切到「全部历史」查看以往任务。"
+          ? "当前会话暂无派活记录。在对话里说「让 CodeBuddy 做 xxx」即可派发。"
           : "暂无派活记录。在对话里说「让 CodeBuddy 做 xxx」即可派发。";
       setButtonList(el.jobsList, `<div class="empty">${emptyMsg}</div>`, "data-job-id");
     }
@@ -1291,6 +1366,10 @@ function renderSnapshot(snap: Snapshot) {
   const jobsHtml = snap.jobs
     .map((j) => {
       const st = safeStatus(j.status);
+      const role = j.sessionId === boundSessionId ? batch?.tasks.find(t => t.job === j.jobId) : undefined;
+      const roleBadge = role && !["running","failed","aborted"].includes(role.state)
+        ? `<span class="badge ${["blocked","uncertain"].includes(role.state) ? "warn" : "board-role"}">${escapeHtml(roleStates[role.state] || role.state)}</span>`
+        : "";
       const sel = j.jobId === selectedJobId ? "selected" : "";
       const whipBadge =
         j.whipCount > 0 ? `<span class="badge whip">第 ${j.whipCount} 鞭</span>` : "";
@@ -1306,6 +1385,7 @@ function renderSnapshot(snap: Snapshot) {
             <span class="badge ${st}">${statusLabel(st)}</span>
           </div>
           <div class="badges">
+            ${roleBadge}
             <span class="badge board-role">${escapeHtml(j.agentName)}</span>
             <span class="badge meta">${escapeHtml(j.modelUsed || j.model || "默认模型")}${j.reasoningEffort ? " · " + escapeHtml(j.reasoningEffort) : ""}${j.contextWindow ? " · " + escapeHtml(contextWindowDisplay(j.contextWindow)) : ""}</span>
             <span class="badge ${j.permissionMode === "bypassPermissions" ? "warn" : "meta"}">${escapeHtml(permissionModeLabel(j.permissionMode))}</span>
@@ -1318,8 +1398,28 @@ function renderSnapshot(snap: Snapshot) {
     })
     .join("");
 
-  if (setButtonList(el.jobsList, jobsHtml, "data-job-id")) {
-    el.jobsList.querySelectorAll<HTMLButtonElement>(".job-item").forEach((item) => {
+  const pendingHtml = batch ? pendingRoles
+    .map((t) => {
+      const stateText = roleStates[t.state] || t.state;
+      const isAlert = ["blocked", "uncertain", "failed"].includes(t.state);
+      const waitText = t.waiting.length ? `等待 ${t.waiting.join("、")}` : "";
+      return `
+        <div class="job-pending" data-pending-role="${escapeHtml(t.role)}">
+          <div class="job-top">
+            <span class="job-title">${escapeHtml(batch.batch_id)} / ${escapeHtml(t.role)}</span>
+            <span class="badge ${isAlert ? "warn" : "meta"}">${escapeHtml(stateText)}</span>
+          </div>
+          <div class="badges">
+            <span class="badge board-role">${escapeHtml(t.role)}</span>
+            ${waitText ? `<span class="badge meta" title="${escapeHtml(waitText)}">${escapeHtml(waitText)}</span>` : ""}
+            ${t.reason ? `<span class="badge warn" title="${escapeHtml(t.reason)}">${escapeHtml(t.reason)}</span>` : ""}
+          </div>
+        </div>`;
+    })
+    .join("") : "";
+
+  if (setButtonList(el.jobsList, jobsHtml + pendingHtml, "data-job-id")) {
+    el.jobsList.querySelectorAll<HTMLButtonElement>("button.job-item[data-job-id]").forEach((item) => {
       item.addEventListener("click", () => {
         const id = item.dataset.jobId;
         if (id && id !== selectedJobId) {
@@ -1330,19 +1430,27 @@ function renderSnapshot(snap: Snapshot) {
   }
 
   const detail = snap.selectedJob;
-  if (!detail || (selectedJobId && detail.jobId !== selectedJobId)) {
+  if (!detail) {
     el.detailCard.style.display = "none";
+    el.detailCard.style.minHeight = "";
+    el.detailCard.removeAttribute("aria-busy");
     if (renderedJobId) resetDetailContent();
     renderedJobId = null;
     renderedJobWhipCount = null;
+    return;
+  }
+  if (selectedJobId && detail.jobId !== selectedJobId) {
     return;
   }
 
   const switchedJob = renderedJobId !== detail.jobId;
   renderedJobId = detail.jobId;
   renderedJobWhipCount = detail.whipCount ?? null;
+  el.detailCard.style.minHeight = "";
+  el.detailCard.removeAttribute("aria-busy");
   el.btnAbortJob.disabled = false;
   el.btnDeleteJob.disabled = false;
+  el.btnSendWhip.disabled = false;
 
   const detailStatus = safeStatus(detail.status);
   el.detailCard.style.display = "flex";
@@ -1402,10 +1510,7 @@ function renderSnapshot(snap: Snapshot) {
         const uri = pill.dataset.uri;
         if (!uri) return;
         try {
-          const res = await app.request({
-            method: "com.google.antigravity/toggle-aux-pane",
-            params: { tabType: "fileView", uri },
-          });
+          const res = await app.request(panel.openFile(uri));
           if (res?.isError) {
             showToast(el.whipToast, "当前视图不支持直接打开文件标签页", true);
           }
@@ -1418,7 +1523,7 @@ function renderSnapshot(snap: Snapshot) {
   renderJobDiff(detail);
 
   el.btnAbortJob.style.display = detailStatus === "running" ? "inline-block" : "none";
-  el.btnDeleteJob.style.display = detailStatus === "running" || detail.worktreePath ? "none" : "inline-block";
+  el.btnDeleteJob.style.display = detailStatus === "running" || detail.batchId || detail.worktreePath ? "none" : "inline-block";
   el.detailWtHint.hidden = !(detailStatus !== "running" && detail.worktreePath);
   el.whipBox.style.display = canSendMessage && detail.threadId ? "flex" : "none";
 }
@@ -1587,34 +1692,67 @@ function applySnapshot(seq: number, snap?: Snapshot) {
   renderSnapshot(snap);
 }
 
-function resetScopeView() {
-  scopePending = true;
-  pendingDetailRefresh = false;
-  selectedJobId = null;
+function holdDetailCardForSwitch(clearContent = false) {
   renderedJobId = null;
   renderedJobWhipCount = null;
-  resetDetailContent();
-  el.detailCard.style.display = "none";
-  const notice = viewScope === "session" && !boundSessionId ? UNBOUND_JOBS_NOTICE : "";
-  setButtonList(el.jobsList, notice ? `<div class="empty">${notice}</div>` : "", "data-job-id");
+  el.btnAbortJob.disabled = true;
+  el.btnDeleteJob.disabled = true;
+  el.btnSendWhip.disabled = true;
+  if (el.detailCard.style.display !== "none") {
+    const h = el.detailCard.offsetHeight;
+    if (h > 0) el.detailCard.style.minHeight = `${h}px`;
+    el.detailCard.setAttribute("aria-busy", "true");
+  }
+  if (clearContent) {
+    resetDetailContent();
+    el.detailTitle.textContent = "加载任务详情…";
+    el.tabEvents.innerHTML = '<div style="color:var(--ink-3)">正在切换任务详情…</div>';
+  }
+}
+
+function resetScopeView(preserveLayout = false) {
+  scopePending = true;
+  renderTeam();
+  pendingDetailRefresh = false;
+  selectedJobId = null;
+  if (preserveLayout) {
+    holdDetailCardForSwitch(true);
+  } else {
+    renderedJobId = null;
+    renderedJobWhipCount = null;
+    resetDetailContent();
+    el.detailCard.style.display = "none";
+    el.detailCard.style.minHeight = "";
+    el.detailCard.removeAttribute("aria-busy");
+    const notice = viewScope === "session" && !boundSessionId ? UNBOUND_JOBS_NOTICE : "";
+    setButtonList(el.jobsList, notice ? `<div class="empty">${notice}</div>` : "", "data-job-id");
+  }
   updateClearHistoryButton();
   updateScopeUi();
 }
 
-function resetSessionBinding(sessionId: string | null, jobId: string | null = null, scope: "session" | "all" = "session") {
+function resetSessionBinding(sessionId: string | null, jobId: string | null = null, scope: "session" | "all" = "session", preserveLayout = false) {
   beginViewRequest();
   boundSessionId = sessionId;
   currentSnapshot = null;
   viewScope = scope;
-  resetScopeView();
+  resetScopeView(preserveLayout);
   selectedJobId = jobId;
-  activeTab = "events";
-  updateActiveTab();
-  el.tabEvents.replaceChildren();
-  setButtonList(el.diffFiles, "", "data-uri");
+  if (preserveLayout && jobId) {
+    el.jobsList.querySelectorAll<HTMLButtonElement>("button.job-item[data-job-id]").forEach((btn) => {
+      const active = btn.dataset.jobId === jobId;
+      btn.classList.toggle("selected", active);
+      btn.setAttribute("aria-current", active ? "true" : "false");
+    });
+  } else {
+    activeTab = "events";
+    updateActiveTab();
+    el.tabEvents.replaceChildren();
+    setButtonList(el.diffFiles, "", "data-uri");
+    el.btnSendWhip.disabled = false;
+  }
   el.whipNote.value = "";
   showToast(el.whipToast, "");
-  el.btnSendWhip.disabled = false;
   boardMutation = null;
   el.boardComposer.removeAttribute("aria-busy");
   el.boardBody.value = "";
@@ -1633,13 +1771,16 @@ function resetSessionBinding(sessionId: string | null, jobId: string | null = nu
 
 function selectJob(jobId: string, jobSessionId?: string) {
   if (viewScope === "all" && jobSessionId && jobSessionId !== boundSessionId) {
-    resetSessionBinding(jobSessionId, jobId, "all");
+    resetSessionBinding(jobSessionId, jobId, "all", true);
   } else if (jobId !== selectedJobId) {
+    beginViewRequest();
     selectedJobId = jobId;
-    renderedJobId = null;
-    renderedJobWhipCount = null;
-    resetDetailContent();
-    el.detailCard.style.display = "none";
+    holdDetailCardForSwitch(false);
+    el.jobsList.querySelectorAll<HTMLButtonElement>("button.job-item[data-job-id]").forEach((btn) => {
+      const active = btn.dataset.jobId === jobId;
+      btn.classList.toggle("selected", active);
+      btn.setAttribute("aria-current", active ? "true" : "false");
+    });
   }
   if (initialized) void fetchSnapshot(false);
 }
@@ -1705,14 +1846,8 @@ async function fetchSnapshot(refreshGit = false) {
       void fetchSnapshot(false);
       return;
     }
-    // Auto-bind to a unique running or recently active session when no explicit host conversation ID was provided.
-    if (!boundSessionId && !requestedSessionId && snap.suggestedSession?.sessionId) {
-      const suggested = snap.suggestedSession;
-      resetSessionBinding(suggested.sessionId, suggested.jobId ?? null);
-      showToast(
-        el.markdownStatus,
-        suggested.reason === "unique_running" ? "已自动绑定当前运行中的会话" : "已自动绑定近期活跃会话",
-      );
+    if (panel.autoBind && !boundSessionId && !requestedSessionId && snap.suggestedSession?.sessionId) {
+      resetSessionBinding(snap.suggestedSession.sessionId, snap.suggestedSession.jobId ?? null);
       void fetchSnapshot(false);
       return;
     }
@@ -1917,7 +2052,7 @@ el.creditsStrip.addEventListener("click", async () => {
     showToast(
       el.markdownStatus,
       staleServer
-        ? "后端 MCP 服务尚未重载，请在插件管理关闭再开启 agy-whip-codebuddy 或重载窗口"
+        ? "后端 MCP 服务尚未重载，请在插件管理关闭再开启 CodeBuddy 监工 或重载窗口"
         : `刷新积分失败: ${raw}`,
       true,
     );
@@ -1962,7 +2097,7 @@ el.permissionCeilingSeg.addEventListener("click", (event) => {
   draftSettings.permissionCeiling = next;
   const clamped = PERMISSION_RANK[draftSettings.permissionMode] > PERMISSION_RANK[next];
   if (clamped) draftSettings.permissionMode = next;
-  void saveDraftSettings(clamped ? "已保存（默认权限已同步钳位到上限）" : "已保存，下一单生效");
+  void saveDraftSettings(clamped ? "已保存（默认权限已同步钳位到上限）" : "已保存，下一单生效", true);
 });
 
 for (const button of markdownButtons) {
@@ -2194,7 +2329,7 @@ el.btnSendWhip.addEventListener("click", async () => {
       content: [
         {
           type: "text",
-          text: `请调用 CodeBuddy 监工的 codebuddy_whip 工具对任务 ${targetId} 抽鞭子返工，具体要求：${note}`,
+          text: currentSnapshot?.selectedJob?.batchId ? "请检查当前 CodeBuddy 批次，用 codebuddy_batch 的 rework 对任务 "+targetId+" 返工："+note : `请调用 CodeBuddy 监工的 codebuddy_whip 工具对会话 ${boundSessionId} 的任务 ${targetId} 抽鞭子返工，具体要求：${note}`,
         },
       ],
     })) as { isError?: boolean } | undefined;
@@ -2229,6 +2364,8 @@ app.ontoolresult = (result) => {
   if (result.isError || !sc?.engine || !sc.settings) return;
 
   const sid = sc.activeSessionId;
+  const host = extractHostContextSessionId(app.getHostContext());
+  if (host && sid !== host) return;
   if (requestedSessionId && sid !== requestedSessionId) return;
   const bindsSession = sid && sid !== boundSessionId;
   if (bindsSession) {
@@ -2322,7 +2459,7 @@ el.cliOnboardingCard.addEventListener("click", async (event) => {
       showToast(
         el.cliOnbToast,
         staleServer
-          ? "后端 MCP 服务尚未重载，暂不支持重新检测。请在插件管理关闭再开启 agy-whip-codebuddy 或重载窗口后再试。"
+          ? "后端 MCP 服务尚未重载，暂不支持重新检测。请在插件管理关闭再开启 CodeBuddy 监工 或重载窗口后再试。"
           : `重新检测失败：${raw}`,
         true,
       );

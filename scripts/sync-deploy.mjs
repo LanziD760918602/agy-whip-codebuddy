@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const TARGET = path.join(os.homedir(), ".gemini", "config", "plugins", "agy-whip-codebuddy");
+const TARGET = process.env.AGY_STAGE_PARENT ? path.resolve(process.env.AGY_STAGE_PARENT,"agy-whip-codebuddy") : path.join(os.homedir(), ".gemini", "config", "plugins", "agy-whip-codebuddy");
 
 if (path.basename(TARGET) !== "agy-whip-codebuddy" || path.resolve(TARGET) === ROOT) {
   throw new Error(`Unsafe deploy target: ${TARGET}`);
@@ -15,11 +15,13 @@ console.log("1/4 Building sidebar UI...");
 execFileSync(process.execPath, [path.join(ROOT, "scripts", "build-ui.mjs")], { cwd: ROOT, stdio: "inherit" });
 
 console.log("2/4 Syncing plugin files to", TARGET);
-fs.mkdirSync(TARGET, { recursive: true });
+if(fs.existsSync(TARGET)) throw Error("安装目录已存在。请先停用并备份旧版到其他目录，或指定全新的 AGY_STAGE_PARENT。");
+fs.mkdirSync(path.dirname(TARGET),{recursive:true});
+fs.mkdirSync(TARGET);
 for (const dir of ["src", "scripts", "skills", "dist"]) {
   const sub = path.join(TARGET, dir);
   if (path.dirname(sub) !== TARGET) throw new Error("Unsafe subdirectory");
-  fs.rmSync(sub, { recursive: true, force: true });
+
   fs.cpSync(path.join(ROOT, dir), sub, { recursive: true });
 }
 fs.mkdirSync(path.join(TARGET, "assets"), { recursive: true });
@@ -37,12 +39,12 @@ const npmCliCandidates = [
   path.join(path.dirname(process.execPath), "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
 ].filter((p) => p && fs.existsSync(p));
 if (npmCliCandidates.length > 0) {
-  execFileSync(process.execPath, [npmCliCandidates[0], "install", "--omit=dev", "--no-audit", "--no-fund"], {
+  execFileSync(process.execPath, [npmCliCandidates[0], "ci", "--omit=dev", "--no-audit", "--no-fund"], {
     cwd: TARGET,
     stdio: "inherit",
   });
 } else {
-  execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], {
+  execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["ci", "--omit=dev", "--no-audit", "--no-fund"], {
     cwd: TARGET,
     stdio: "inherit",
   });

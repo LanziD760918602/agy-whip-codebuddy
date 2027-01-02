@@ -257,6 +257,9 @@ function sanitizeJob(raw) {
   }
   return {
     jobId: raw.jobId,
+    batchDeadline: Number.isSafeInteger(raw.batchDeadline) ? raw.batchDeadline : undefined,
+    batchId: typeof raw.batchId === "string" ? raw.batchId : undefined,
+    pinnedBase: /^[a-f0-9]{40,64}$/.test(raw.pinnedBase) ? raw.pinnedBase : undefined,
     sessionId: typeof raw.sessionId === "string" && raw.sessionId.trim() ? raw.sessionId : undefined,
     agentName: AGENT_NAME.safeParse(raw.agentName).data ?? defaultAgentName(raw.jobId),
     enableBoard: raw.enableBoard === true && typeof raw.sessionId === "string" && Boolean(raw.sessionId.trim()),
@@ -480,6 +483,7 @@ function summarizeJob(j, includeProgress = true) {
   const lastEv = j.events[j.events.length - 1];
   return {
     jobId: j.jobId,
+    batchId: j.batchId,
     sessionId: j.sessionId,
     agentName: j.agentName,
     worktreePath: j.worktreePath,
@@ -755,19 +759,24 @@ function createJobStore({ dataDir, instanceId }) {
   // Windows reuses PIDs aggressively. Older runners only refresh the inline timestamp.
   function isRunnerHeartbeatStale(job, now = Date.now()) {
     if (job.status !== "running" || job.launchNonce) return false;
+    const beat = latestHeartbeatMs(job);
+    return Number.isFinite(beat) && now - beat > RUNNER_HEARTBEAT_STALE_MS;
+  }
+
+  function latestHeartbeatMs(job) {
     let beat = Date.parse(job.heartbeatAt);
     let hb;
     try {
       hb = readHeartbeat(job.jobId, job.whipCount);
     } catch (error) {
       // A temporarily unreadable heartbeat is not evidence of a dead runner.
-      if (TRANSIENT_FILE_ERRORS.has(error.code)) return false;
+      if (TRANSIENT_FILE_ERRORS.has(error.code)) return NaN;
       throw error;
     }
     if (job.ownerInstanceId && hb?.ownerInstanceId === job.ownerInstanceId && validTimestamp(hb.heartbeatAt)) {
       beat = Math.max(Number.isFinite(beat) ? beat : -Infinity, Date.parse(hb.heartbeatAt));
     }
-    return Number.isFinite(beat) && now - beat > RUNNER_HEARTBEAT_STALE_MS;
+    return beat;
   }
 
   function isLiveForeignJob(job) {
@@ -936,7 +945,7 @@ function createJobStore({ dataDir, instanceId }) {
       if (!Array.isArray(signals)) throw new TypeError("A jobs update must return an array of completion records.");
       const finishing = new Map(signals.map((job) => [job.jobId, job.whipCount]));
       let terminalCount = 0;
-      const retained = jobs.filter((job) => job.status === "running" || job.worktreePath || isLiveForeignJob(job) ||
+      const retained = jobs.filter((job) => job.status === "running" || job.batchId || job.worktreePath || isLiveForeignJob(job) ||
         terminalCount++ < MAX_HISTORY_JOBS || finishing.get(job.jobId) === job.whipCount);
       saveJson(JOBS_FILE, retained, instanceId, { compact: true });
       beforeRelease?.();
@@ -1009,14 +1018,23 @@ function createJobStore({ dataDir, instanceId }) {
     signalName, writeCompletionSignal, readCompletionSignal, waitForTurnCompletion,
     turnInputPath, writeTurnInput, readTurnInput, removeTurnInput, sweepExpiredTurnInputs,
     abortSignalPath, writeAbortSignal, readAbortSignal, removeAbortSignal,
-    heartbeatPath, writeHeartbeat, readHeartbeat, removeHeartbeat, isRunnerHeartbeatStale,
+    heartbeatPath, writeHeartbeat, readHeartbeat, removeHeartbeat, latestHeartbeatMs, isRunnerHeartbeatStale,
     launchErrorPath, writeLaunchError, readLaunchError, removeLaunchError,
   };
 }
 
 function normalizeCwdKey(cwd) {
-  const resolved = path.resolve(String(cwd || "")).replace(/[\\/]+$/, "");
+  let resolved = path.resolve(String(cwd || ""));
+  try { resolved = fs.realpathSync.native(resolved); } catch { /* missing paths keep the lexical key */ }
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function directoriesOverlap(a,b) {
+  const inside = (parent,child) => {
+    const rel = path.relative(parent,child);
+    return !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep);
+  };
+  return inside(a,b) || inside(b,a);
 }
 
 function findDirectWriteConflict(jobs, { cwd, permissionMode, worktree, excludeJobId }) {
@@ -1027,7 +1045,7 @@ function findDirectWriteConflict(jobs, { cwd, permissionMode, worktree, excludeJ
     j.jobId !== excludeJobId &&
     j.status === "running" &&
     j.permissionMode !== "read-only" &&
-    normalizeCwdKey(j.cwd) === key
+    directoriesOverlap(normalizeCwdKey(j.cwd), key)
   ) || null;
 }
 

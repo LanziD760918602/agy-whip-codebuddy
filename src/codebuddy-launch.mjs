@@ -53,16 +53,20 @@ export function resolveCodebuddyLaunchSpec({
 } = {}) {
   const wrapJs = (jsPath) => ({ command: execPath, prefixArgs: [jsPath], label: jsPath });
 
+  // Never interpolate CLI arguments into cmd.exe. Only unwrap known npm shims.
+  const unwrapCmd = (shim) => {
+    const js = path.join(path.dirname(shim), "node_modules", "@tencent-ai", "codebuddy-code", "dist", "codebuddy.js");
+    if (isRegularFile(js)) return wrapJs(js);
+    const exe = shim.replace(/\.cmd$/i, ".exe");
+    if (isRegularFile(exe)) return { command: exe, prefixArgs: [], label: exe };
+    throw new Error("无法直接启动独立 .cmd，请将 CODEBUDDY_BINARY_PATH 指向 codebuddy.js 或 codebuddy.exe");
+  };
   const override = typeof env.CODEBUDDY_BINARY_PATH === "string" && env.CODEBUDDY_BINARY_PATH.trim();
   if (override) {
     const resolved = path.resolve(env.CODEBUDDY_BINARY_PATH.trim());
     if (!isRegularFile(resolved)) throw new Error(`CODEBUDDY_BINARY_PATH 文件不存在: ${resolved}`);
     if (/\.(mjs|cjs|js)$/i.test(resolved)) return wrapJs(resolved);
-    if (platform === "win32" && /\.cmd$/i.test(resolved)) {
-      const siblingJs = path.join(path.dirname(resolved), "node_modules", "@tencent-ai", "codebuddy-code", "dist", "codebuddy.js");
-      if (isRegularFile(siblingJs)) return wrapJs(siblingJs);
-      return { command: "cmd.exe", prefixArgs: ["/d", "/s", "/c", resolved], label: resolved };
-    }
+    if (platform === "win32" && /\.cmd$/i.test(resolved)) return unwrapCmd(resolved);
     return { command: resolved, prefixArgs: [], label: resolved };
   }
 
@@ -73,11 +77,7 @@ export function resolveCodebuddyLaunchSpec({
 
     const found = findCodebuddyInPath({ env, platform });
     if (found) {
-      if (/\.cmd$/i.test(found)) {
-        const siblingJs = path.join(path.dirname(found), "node_modules", "@tencent-ai", "codebuddy-code", "dist", "codebuddy.js");
-        if (isRegularFile(siblingJs)) return wrapJs(siblingJs);
-        return { command: "cmd.exe", prefixArgs: ["/d", "/s", "/c", found], label: found };
-      }
+      if (/\.cmd$/i.test(found)) return unwrapCmd(found);
       return { command: found, prefixArgs: [], label: found };
     }
   }
@@ -151,7 +151,7 @@ export function buildCodebuddyTurnArgs(job, turn, { boardScriptPath, nodePath = 
   }
 
   const instructions = [
-    `You are worker "${role}" executing a delegated task or collaborating as a peer with Antigravity headlessly.`,
+    `You are worker "${role}" executing a delegated task or collaborating as a peer with the host agent headlessly.`,
     "Never enter plan mode, never write plan files, and never call ExitPlanMode.",
     "Do not ask the human user interactive questions. When done or blocked, reply directly in concise engineering Chinese (or the language of the task prompt) with results, changed files, verification evidence, and remaining blockers.",
     turn.enableBoard

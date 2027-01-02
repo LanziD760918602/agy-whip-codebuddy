@@ -491,6 +491,56 @@
       box-shadow: var(--shadow-pill);
     }
 
+    .team-inline {
+      font-size: 12px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+      background: var(--canvas);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .team-inline[hidden] { display: none; }
+    .team-bar, .team-summary, .team-actions { display: flex; align-items: center; gap: 6px; }
+    .team-bar, .team-summary { flex-wrap: wrap; }
+    .team-summary { min-width: 0; }
+    .team-actions { margin-left: auto; flex-shrink: 0; }
+    .team-actions button { padding: 4px 8px; }
+    #team-id {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-3);
+      user-select: all;
+    }
+    #team-alert { color: var(--warn); white-space: pre-line; }
+    #team-note { color: var(--err); }
+    #team-alert:empty, #team-note:empty { display: none; }
+
+    .job-pending {
+      width: 100%;
+      border-radius: var(--radius-md);
+      padding: 10px 14px;
+      background: var(--canvas);
+      border: 1px dashed var(--surface-hover);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      opacity: 0.9;
+      cursor: default;
+    }
+    .job-pending .badge {
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .job-pending .badge.warn {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      border-radius: var(--radius-sm);
+    }
+
     .jobs-list {
       display: flex;
       flex-direction: column;
@@ -1515,7 +1565,7 @@
       </div>
     </section>
 
-    <section class="surface">
+    <section class="surface" id="jobs-card">
       <div class="jobs-toolbar">
         <span class="section-title">任务监控</span>
         <div style="display:flex; align-items:center; gap:6px;">
@@ -1526,8 +1576,21 @@
           <button type="button" id="btn-clear-history" title="清理当前视图下的非运行中历史记录" disabled>清空</button>
         </div>
       </div>
+      <div class="team-inline" id="team" role="region" aria-label="当前批次" hidden>
+        <div class="team-bar">
+          <div class="team-summary">
+            <strong id="team-name"></strong>
+            <code id="team-id" title="当前批次 ID"></code>
+          </div>
+          <div class="team-actions">
+            <button type="button" class="danger" id="stop-team" disabled>停止批次</button>
+          </div>
+        </div>
+        <div id="team-alert" role="status"></div>
+        <div id="team-note" role="status"></div>
+      </div>
       <div class="jobs-list" id="jobs-list">
-        <div class="empty">当前面板尚未绑定到具体会话。可在上方下拉框选择会话，或在对话中派发新任务后自动绑定。</div>
+        <div class="empty">当前面板尚未绑定到具体会话。请在上方选择会话，或从当前对话打开监工。</div>
       </div>
     </section>
 

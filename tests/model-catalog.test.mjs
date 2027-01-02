@@ -291,7 +291,7 @@ test("resolveRequestedModel rejects unknown models with top-5 fuzzy candidates",
   assert.equal(partial.suggestions[0].id, "minimax-m4");
   assert.ok(partial.suggestions.length <= 5);
   assert.match(partial.error, /未找到模型 "minimax"。相近候选：/);
-  assert.match(partial.error, /open_codebuddy_monitor\(include_models=true\)/);
+  assert.match(partial.error, /codebuddy_status\(include_context=true, include_models=true\)/);
 
   const missing = resolveRequestedModel("totally-bogus-model-zzz-999", SAMPLE_CATALOG);
   assert.equal(missing.ok, false);

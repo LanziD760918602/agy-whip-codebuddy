@@ -32,5 +32,5 @@ npm run preview:assets
 1. **如需展示新控件/新文案**：按需编辑 `docs/readme-preview/demo-data.mjs`（严禁填入个人本机路径、真实 Token 或隐私项目名）。
 2. **更新版本号**：同步修改 `package.json`、`package-lock.json` 与 `plugin.json` 中的 `version`。
 3. **重生成预览图**：运行 `node scripts/build-ui.mjs && node docs/readme-preview/generate-previews.mjs`，目视抽查 `assets/preview-*.png` 无裁切或错位。
-4. **同步微调 `README.md`**：更新必要的功能描述或示例，运行 `node --test tests/*.test.mjs` 与 `node scripts/sync-deploy.mjs`。
+4. **同步微调 `README.md`**：更新必要的功能描述或示例，运行 `node --test tests/*.test.mjs` 与 `npm run build`。
 5. **提交并发布 Release**：提交代码、打 `vX.Y.Z` 标签、推送并执行 `gh release create vX.Y.Z --latest`。

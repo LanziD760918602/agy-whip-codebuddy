@@ -7,8 +7,10 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const FAKE_CLI = path.join(ROOT, "tests", "fixtures", "fake-codebuddy.mjs");
+const SOURCE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const ROOT = process.env.OVERSEER_TEST_PACKAGE || SOURCE;
+const agy = fs.existsSync(path.join(SOURCE, "mcp_config.json"));
+const FAKE_CLI = path.join(SOURCE, "tests", "fixtures", "fake-codebuddy.mjs");
 
 function textOf(res) {
   return (res.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
@@ -34,6 +36,23 @@ function jobIdFrom(text) {
   assert.ok(m, `No job_id in: ${text}`);
   return m[1];
 }
+
+test("Runner summary and recovery use only the latest heartbeat from the current owner", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-status-beat-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const { createJobStore, RUNNER_HEARTBEAT_STALE_MS } = await import("../src/job-store.mjs");
+  const store = createJobStore({ dataDir, instanceId: "inst_1_test" });
+  const now = Date.now();
+  const old = now - RUNNER_HEARTBEAT_STALE_MS - 1;
+  const job = { jobId: "cb_runner_000001", whipCount: 0, status: "running",
+    ownerInstanceId: "inst_2_runner", heartbeatAt: new Date(old).toISOString() };
+  store.writeHeartbeat(job.jobId, 0, "inst_3_other", new Date(now).toISOString());
+  assert.equal(store.latestHeartbeatMs(job), old);
+  assert.equal(store.isRunnerHeartbeatStale(job, now), true);
+  store.writeHeartbeat(job.jobId, 0, job.ownerInstanceId, new Date(now).toISOString());
+  assert.equal(store.latestHeartbeatMs(job), now);
+  assert.equal(store.isRunnerHeartbeatStale(job, now), false);
+});
 
 test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abort/board flows", async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-mcp-data-"));
@@ -93,7 +112,14 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
     assert.equal(names.has(banned), false, `unexpected tool ${banned}`);
   }
   const openTool = tools.find((tool) => tool.name === "open_codebuddy_monitor");
+  const statusTool = tools.find((tool) => tool.name === "codebuddy_status");
+  assert.equal(statusTool._meta?.ui, undefined);
+  for (const flag of ["include_context", "include_models"]) {
+    assert.equal(statusTool.inputSchema.properties[flag].type, "boolean");
+  }
   assert.equal(openTool._meta?.ui?.resourceUri, "ui://codebuddy-overseer/monitor.html");
+  if (agy) assert.equal(openTool._meta["com.google.antigravity/ui"].entrypoints[0].type,"aux_pane");
+  else assert.deepEqual(openTool._meta["openai/ui"].entrypoints, [{type:"thread"}]);
   const dispatchTool = tools.find((tool) => tool.name === "codebuddy_dispatch");
   assert.notDeepEqual(dispatchTool._meta?.ui?.visibility, ["app"]);
   const snapTool = tools.find((tool) => tool.name === "app_get_snapshot");
@@ -114,7 +140,27 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   assert.equal(resource.contents[0].mimeType, "text/html;profile=mcp-app");
 
   const sid = "sess-mcp-test-1";
+  const status = (args, meta) => client.callTool({ name: "codebuddy_status", arguments: args, _meta: meta });
+  const empty = await status({ session_id: sid });
+  assert.deepEqual(empty, { content: [{ type: "text", text: "当前会话没有 CodeBuddy 任务记录。" }] });
+  assert.deepEqual(await status({ session_id: sid, include_context: false, include_models: false }), empty);
+  assert.equal((await status({ include_context: true })).isError, true);
+  const meta = { conversationId: sid };
+  assert.equal((await status({ session_id: "wrong", include_models: true }, meta)).isError, true);
+  const context = await status({ include_context: true }, meta);
+  const snapshot = context.structuredContent;
+  assert.equal(snapshot.activeSessionId, sid);
+  assert.deepEqual(snapshot.counts, { session: 0, all: 0 });
+  assert.equal(snapshot.engine.runningJobs, 0);
+  assert.deepEqual(Object.keys(snapshot.cli).sort(), ["installed", "loggedIn", "status"]);
+  assert.deepEqual(Object.keys(snapshot).sort(), ["activeSessionId", "cli", "counts", "engine", "settings"]);
+  assert.match(textOf(context), /权限.*上限.*revision/);
+  assert.doesNotMatch(textOf(context), /面板已刷新/);
   const mon = await client.callTool({ name: "open_codebuddy_monitor", arguments: { session_id: sid } });
+  for (const field of ["model", "reasoningEffort", "contextWindow", "permissionMode", "permissionCeiling", "revision"]) {
+    assert.ok(field in snapshot.settings);
+    assert.equal(snapshot.settings[field], mon.structuredContent.settings[field]);
+  }
   assert.equal(mon.isError, undefined);
   assert.match(textOf(mon), /CodeBuddy 监工面板已刷新/);
 
@@ -151,7 +197,7 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
     arguments: { job_id: jobId, prompt: "should also fail without session_id", wait_seconds: 0 },
   });
   assert.equal(missingSid.isError, true);
-  assert.ok(textOf(missingSid).includes("属于其他会话"), textOf(missingSid));
+  assert.ok(textOf(missingSid).includes("session_id"), textOf(missingSid));
 
   const missingJob = await client.callTool({
     name: "codebuddy_whip",
@@ -197,6 +243,17 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   assert.match(textOf(readOnlyOk), /status: completed/);
 
   // 4. Abort running task via MCP
+  const other = { conversationId: "another-session" };
+  const isolated = await status({ include_context: true }, other);
+  assert.deepEqual(isolated.structuredContent.counts, { session: 0, all: 0 });
+  assert.equal(isolated.structuredContent.engine.runningJobs, 0);
+  assert.ok(!JSON.stringify(isolated).includes(hangJobId));
+  assert.equal((await status({ include_context: true, job_id: hangJobId }, other)).isError, true);
+  const running = await status({ include_context: true, job_id: hangJobId, wait_seconds: 1 }, meta);
+  assert.equal(jobIdFrom(textOf(running)), hangJobId);
+  assert.match(textOf(running), /Runner.*存活.*心跳.*\d+ 秒前/);
+  assert.equal(running.structuredContent.engine.runningJobs, 1);
+  assert.match(textOf(await status({ session_id: sid, job_id: hangJobId })), /Runner.*心跳/);
   const abortRes = await client.callTool({
     name: "codebuddy_abort",
     arguments: { job_id: hangJobId, session_id: sid, reason: "测试中止" },
@@ -223,10 +280,14 @@ test("MCP stdio server exposes pruned tools and runs dispatch/whip/conflict/abor
   assert.match(textOf(capped), /permissionMode: read-only/);
   assert.match(textOf(capped), /已强制降级为 read-only/);
 
-  await client.callTool({
-    name: "app_update_settings",
-    arguments: { session_id: sid, permission_ceiling: "auto" },
-  });
+  for (const expected_revision of [undefined, setRes.structuredContent.settings.revision - 1]) {
+    const denied = await client.callTool({name:"app_update_settings",
+      arguments:{session_id:"stale-panel",permission_ceiling:"auto",expected_revision}});
+    assert.equal(denied.isError, true);
+  }
+  const restored = await client.callTool({name:"app_update_settings",
+    arguments:{session_id:sid,permission_ceiling:"auto",expected_revision:setRes.structuredContent.settings.revision}});
+  assert.equal(restored.structuredContent.settings.permissionCeiling, "auto");
 
   const snap = await client.callTool({
     name: "app_get_snapshot",
@@ -415,11 +476,11 @@ test("model routing: include_models opt-in, alias normalization, and dispatch/wh
   assert.equal(monDefault.isError, undefined);
   const ms = monDefault.structuredContent.settings;
   const expectedSummary = `CodeBuddy 监工面板已刷新 | 默认配置: ${ms.model || "跟随 CodeBuddy 默认模型"} (effort=${ms.reasoningEffort || "默认"}, 权限=${ms.permissionMode}, 上限=${ms.permissionCeiling}) | 本会话任务: ${monDefault.structuredContent.counts.session} / 全部: ${monDefault.structuredContent.counts.all} (施工中: ${monDefault.structuredContent.engine.runningJobs})`;
-  assert.equal(textOf(monDefault), expectedSummary);
+  assert.equal(textOf(monDefault), expectedSummary + "\nsession_id: " + sid);
   assert.equal("models" in monDefault.structuredContent, false);
 
   const monFalse = await client.callTool({ name: "open_codebuddy_monitor", arguments: { session_id: sid, include_models: false } });
-  assert.equal(textOf(monFalse), expectedSummary);
+  assert.equal(textOf(monFalse), expectedSummary + "\nsession_id: " + sid);
   assert.equal("models" in monFalse.structuredContent, false);
 
   const monModels = await client.callTool({ name: "open_codebuddy_monitor", arguments: { session_id: sid, include_models: true } });
@@ -431,6 +492,15 @@ test("model routing: include_models opt-in, alias normalization, and dispatch/wh
   assert.equal(monModels.structuredContent.models.length, 2);
   assert.deepEqual(monModels.structuredContent.models.map((m) => m.id), ["fake-official", "custom-local:fake-local"]);
   assert.ok(!textOf(monModels).includes("never-leak"));
+  for (const include_context of [true, false]) {
+    const result = await client.callTool({
+      name: "codebuddy_status", arguments: { session_id: sid, include_context, include_models: true },
+    });
+    assert.equal(result.structuredContent.activeSessionId, sid);
+    assert.deepEqual(result.structuredContent.models, monModels.structuredContent.models);
+    assert.match(textOf(result), /模型目录共 2 个/);
+    assert.doesNotMatch(JSON.stringify(result), /never-leak/);
+  }
 
   // Invalid model rejected before creating any job or sidecar.
   const beforeJobs = monDefault.structuredContent.counts.all;
@@ -440,7 +510,7 @@ test("model routing: include_models opt-in, alias normalization, and dispatch/wh
   });
   assert.equal(badDispatch.isError, true);
   assert.match(textOf(badDispatch), /未找到模型 "totally-unknown-model-xyz-999"/);
-  assert.match(textOf(badDispatch), /open_codebuddy_monitor\(include_models=true\)/);
+  assert.match(textOf(badDispatch), /codebuddy_status\(include_context=true, include_models=true\)/);
   assert.ok(!textOf(badDispatch).includes("job_id:"));
   const turnsDir = path.join(dataDir, "turns");
   assert.ok(!fs.existsSync(turnsDir) || fs.readdirSync(turnsDir).length === 0);
@@ -686,13 +756,13 @@ test("effort & context adaptation: settings, monitor summary, dispatch/whip fall
   assert.equal(invalidRejected, true);
 });
 
-test("session auto-bind: unique running, recent activity, ambiguity fallback and safe workspaceLabel", async (t) => {
+if (!agy) test("Codex thread binding requires explicit selection or matching host metadata", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cb-autobind-"));
   const dataDir = path.join(tmp, "data");
   const workDirA = path.join(tmp, "proj-alpha");
-  const workDirB = path.join(tmp, "proj-beta");
+  
   fs.mkdirSync(workDirA, { recursive: true });
-  fs.mkdirSync(workDirB, { recursive: true });
+
   let client;
   let transport;
   t.after(async () => {
@@ -707,6 +777,7 @@ test("session auto-bind: unique running, recent activity, ambiguity fallback and
     env: {
       ...process.env,
       CODEBUDDY_BINARY_PATH: FAKE_CLI,
+      CODEBUDDY_CONFIG_DIR: tmp,
       CODEBUDDY_OVERSEER_DISABLE_UPDATE_CHECK: "1",
     },
     stderr: "pipe",
@@ -714,12 +785,8 @@ test("session auto-bind: unique running, recent activity, ambiguity fallback and
   client = new Client({ name: "autobind-test", version: "1.0.0" });
   await client.connect(transport);
 
-  // 1. Fresh server with no activity => no suggestedSession.
-  const snapEmpty = await client.callTool({ name: "app_get_snapshot", arguments: { scope: "session" } });
-  assert.equal(snapEmpty.structuredContent.activeSessionId, undefined);
-  assert.equal(snapEmpty.structuredContent.suggestedSession, null);
-
-  // 2. Single recent activity via board_pin => suggestedSession reason="recent_activity".
+  const open = (meta) => client.callTool({ name: "open_codebuddy_monitor", arguments: {}, _meta: meta });
+  assert.equal((await open({ sessionId: "transport" })).structuredContent.activeSessionId, undefined);
   const sidA = "sess-alpha";
   const sidB = "sess-beta";
   await client.callTool({
@@ -728,25 +795,23 @@ test("session auto-bind: unique running, recent activity, ambiguity fallback and
   });
   const snapRecentOne = await client.callTool({ name: "app_get_snapshot", arguments: { scope: "session" } });
   assert.equal(snapRecentOne.structuredContent.activeSessionId, undefined);
-  assert.deepEqual(snapRecentOne.structuredContent.suggestedSession, {
-    sessionId: sidA,
-    reason: "recent_activity",
-  });
-
-  // 3. Explicit session_id passed => activeSessionId set and suggestedSession null.
+  for (const meta of [{threadId:sidA}, {thread_id:sidA}]) {
+    assert.equal((await open(meta)).structuredContent.activeSessionId, sidA);
+    const wrong = await client.callTool({ name: "board_clear", arguments: { session_id: sidA }, _meta: {threadId:sidB} });
+    assert.equal(wrong.isError, true);
+  }
+  assert.equal((await open({threadId:sidA,thread_id:sidB})).isError, true);
   const snapBound = await client.callTool({ name: "app_get_snapshot", arguments: { scope: "session", session_id: sidA } });
   assert.equal(snapBound.structuredContent.activeSessionId, sidA);
-  assert.equal(snapBound.structuredContent.suggestedSession, null);
-
-  // 4. Second session also has recent activity => ambiguous, suggestedSession falls back to null.
+  assert.equal(snapBound.structuredContent.board.pins.length, 1);
   await client.callTool({
     name: "board_pin",
     arguments: { session_id: sidB, key: "plan", title: "Beta Plan", content: "step 1" },
   });
   const snapRecentTwo = await client.callTool({ name: "app_get_snapshot", arguments: { scope: "session" } });
-  assert.equal(snapRecentTwo.structuredContent.suggestedSession, null);
+  assert.equal(snapRecentTwo.structuredContent.activeSessionId, undefined);
 
-  // 5. Unique running job overrides multi-recent ambiguity => reason="unique_running" + safe workspaceLabel.
+  // A single running job must not bind another thread.
   const runA = await client.callTool({
     name: "codebuddy_dispatch",
     arguments: {
@@ -756,25 +821,49 @@ test("session auto-bind: unique running, recent activity, ambiguity fallback and
   });
   const jobIdA = jobIdFrom(textOf(runA));
   const snapUniqueRun = await client.callTool({ name: "app_get_snapshot", arguments: { scope: "session" } });
-  assert.equal(snapUniqueRun.structuredContent.suggestedSession?.sessionId, sidA);
-  assert.equal(snapUniqueRun.structuredContent.suggestedSession?.reason, "unique_running");
-  assert.equal(snapUniqueRun.structuredContent.suggestedSession?.jobId, jobIdA);
+  assert.equal(snapUniqueRun.structuredContent.activeSessionId, undefined);
+  assert.equal(snapUniqueRun.structuredContent.jobs.length, 0);
+  for (const [name, args] of [
+    ["app_abort_job", { scope:"all" }], ["codebuddy_abort", {}],
+    ["codebuddy_status", {}], ["app_delete_job", {scope:"all"}],
+    ["codebuddy_whip", {prompt:"x"}], ["codebuddy_worktree_cleanup", {}],
+  ]) {
+    const denied = await client.callTool({name, arguments:{job_id:jobIdA,...args}});
+    assert.equal(denied.isError, true, name);
+    const mismatch = await client.callTool({name, arguments:{job_id:jobIdA,session_id:sidA,...args},_meta:{thread_id:sidB}});
+    assert.equal(mismatch.isError, true, name);
+  }
   const sessAEntry = snapUniqueRun.structuredContent.sessions.find((s) => s.sessionId === sidA);
   assert.equal(sessAEntry?.workspaceLabel, "proj-alpha");
   assert.ok(!sessAEntry.workspaceLabel.includes(tmp), "workspaceLabel must never expose absolute path");
 
-  // 6. Two different sessions running simultaneously => ambiguous, suggestedSession falls back to null.
+  // Two concurrent conversations in one workspace.
+  assert.equal((await open({thread_id:sidB})).structuredContent.counts.all, 0);
   const runB = await client.callTool({
     name: "codebuddy_dispatch",
+    _meta: {thread_id:sidB},
     arguments: {
-      prompt: "HANG_UNTIL_ABORT beta", session_id: sidB, cwd: workDirB,
+      prompt: "HANG_UNTIL_ABORT beta", cwd: workDirA,
       title: "Beta Running", permission_mode: "read-only", wait_seconds: 0,
     },
   });
   const jobIdB = jobIdFrom(textOf(runB));
   const snapDualRun = await client.callTool({ name: "app_get_snapshot", arguments: { scope: "session" } });
-  assert.equal(snapDualRun.structuredContent.suggestedSession, null);
+  assert.equal(snapDualRun.structuredContent.activeSessionId, undefined);
 
+  for (const [thread_id, jobId] of [[sidA, jobIdA], [sidB, jobIdB]]) {
+    const res = await client.callTool({name:"app_get_snapshot", arguments:{scope:"all"}, _meta:{thread_id}});
+    assert.deepEqual(res.structuredContent.jobs.map(j => j.jobId), [jobId]);
+    assert.deepEqual(res.structuredContent.sessions.map(s => s.sessionId), [thread_id]);
+    assert.equal(res.structuredContent.threadLocked, true);
+  }
+
+  const unboundClear = await client.callTool({name:"app_clear_history", arguments:{scope:"all"}});
+  assert.equal(unboundClear.isError, true);
+  const crossAbort = await client.callTool({name:"app_abort_job", arguments:{job_id:jobIdA}, _meta:{threadId:sidB}});
+  assert.equal(crossAbort.isError, true);
+  const unauthorized = await client.callTool({name:"codebuddy_dispatch", arguments:{cwd:workDirA,prompt:"no thread"}});
+  assert.equal(unauthorized.isError,true);
   // Cleanup running test jobs.
   await client.callTool({ name: "codebuddy_abort", arguments: { job_id: jobIdA, session_id: sidA } });
   await client.callTool({ name: "codebuddy_abort", arguments: { job_id: jobIdB, session_id: sidB } });

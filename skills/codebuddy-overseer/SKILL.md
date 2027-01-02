@@ -14,6 +14,19 @@ description: >-
 
 # CodeBuddy Overseer Workflow
 
+## 团队调度与恢复（0.3.0）
+
+用户明确指定 CodeBuddy 协作时，简单任务沿用单任务流程。复杂任务优先使用 codebuddy_batch。主控负责决策、证据核对和测试，工具只按依赖与预算执行。未授权禁止开工、发布、外发资料或使用付费模型。
+
+1. 首派前、恢复和定时唤醒时用无界面的 `codebuddy_status(include_context=true)` 核对宿主对话 ID、默认配置和权限上限，按宿主要求传 session_id。标识缺失或不符时停止并核对。需要核对模型精确 ID 时加 `include_models=true`。仅用户明确要求查看监工面板时调用 `open_codebuddy_monitor`。确认项目绝对路径后查 codebuddy_batch 的 status，已有活动批次须核对身份和工作区再续跑。同一对话一次一个批次。多个独立项目可用独立对话或分别用单任务接口并行。无 Git 时只读可组队，写任务按目录串行，禁止假设有快照保护。
+2. create 传 session_id、全新 batch_id、cwd、model、parallel、minutes、retries 和按拓扑顺序排列的 tasks。每项有 role、prompt，可加 depends 数组。写角色明确列出互斥的仓库相对文件 files，使用 acceptEdits。其他角色只读。复审用 review_of 指定写角色，工具自动加入依赖。先在黑板固定接口约定、验收标准与禁区。根据独立工作数量选择并发，默认 4，需要十路时指定 10。先用小批确认资源和结果，随后扩量。不得为凑数派工。
+3. 每次变更带最新 revision 和原 batch_id。advance 派满就绪角色。用 codebuddy_status 按 job 等待并检查结果、实际 diff、测试和黑板，逐项 accept 附 note 记录证据。写角色 accept 冻结交付版本，复审另行验收。每验收一项就 advance 补位。需要返工时用 rework 加 role、note 续接原会话，重审关联结果。已启动的下游不可静默作废。失败时继续独立分支，禁止跳过失败依赖。
+4. 有写入时必须先核查所有交付和授权，再 integrate 到原干净仓库。主控在用户项目执行约定测试、检查状态与实际差异，通过才 finish 并在 note 提供命令与结果。只读批次直接凭证据 finish。未通过保留工作树和补丁，报告失败，另开修复批次前先核对现场。禁止自动提交、推送、覆盖或清理用户文件。
+5. 断线或响应丢失先 status，按 job 核对既有轮次。遇 uncertain、check-integration、基准漂移、超时、权限或模型变化、连续无进展时停止自动写入并报告。用户叫停立即 cancel 后查询至 cancelled。终态停止跟进。支持同线程唤醒且已获授权时可按预算跟进，先重新核对身份、目录、任务、工具、模型与时间；否则当前回合持续等待或在原会话手动恢复。绝不承诺离线唤醒。
+
+文件清单限制自动集成范围，Git 工作树不能隔离系统访问。仅在可信项目上使用。时间预算按批次计算，返工上限按角色计算，均不等于计费封顶。
+
+
 Use this skill ONLY when the user explicitly asks to send a task to or use
 **CodeBuddy** / **WorkBuddy Code** (CLI `codebuddy`/`cbc`, **NOT the WorkBuddy
 desktop application**), follow up (返工/抽鞭子) on an existing CodeBuddy job,
@@ -26,8 +39,9 @@ explicitly requested CodeBuddy / WorkBuddy Code CLI.
 ## Mounted MCP Tools
 
 - 打开面板、派单、查询时都传当前 Antigravity 会话 ID（`<user_information>` 里的 `Conversation ID`）作为 `session_id`，保证侧边栏与黑板按当前会话隔离。
-- `open_codebuddy_monitor`：打开或刷新侧边栏「CodeBuddy 监工」面板。入参 `session_id`、可选 `job_id`、可选 `include_models`（仅需选模或多模型分派时传 `true` 获取紧凑模型清单，日常省略）。
-  - 首次准备派单前、或在旧对话恢复查看进度时，建议先调用一次 `open_codebuddy_monitor(session_id=<Conversation ID>)` 精确绑定侧边栏面板；用户想看实时进度时也调它。
+- 通过 `codebuddy_status(session_id=<Conversation ID>, include_context=true)` 核对 `structuredContent.activeSessionId`。
+- 首派前、恢复、检查权限上限、选模型和定时唤醒时，一律用上述无界面核验。会话 ID 缺失或不符时停止派工并核对，禁止猜最近活跃会话。仅查模型表时加 `include_models=true`。定时检查可带 `job_id` 查看 Runner 存活状态和最近心跳。
+- 仅当用户明确要求打开或查看监工面板时调用 `open_codebuddy_monitor(session_id=<Conversation ID>)`。
 - `codebuddy_dispatch`：新起一个 CodeBuddy 任务。入参：
   - `prompt`（必填，结构化任务书）、`session_id`（必填，当前 Conversation ID）、`cwd`（**必填绝对路径**，按下方「Workspace Selection Rules」传入，严禁省略或传相对路径）
   - `title`、`agent_name`（角色名）、`enable_board`（默认 true）
@@ -43,7 +57,7 @@ explicitly requested CodeBuddy / WorkBuddy Code CLI.
   - `worktree`（默认 false）：为 true 时从仓库 `HEAD` 创建独立 detached worktree 施工，适合多个写任务并行。
   - `wait_seconds`（默认取设置，通常 25，上限 50）。
 - `codebuddy_whip`：在已有任务上返工或发起下一轮讨论（底层 `codebuddy --resume <cbSessionId>`）。入参 `job_id`、`session_id`、`prompt`，可选 `permission_mode`、`model`、`reasoning_effort`、`context_window`（可选，透传 `--context-window`）、`max_turns`、`autocompact`、`wait_seconds`。任务仍在运行时不能返工，需先完成或中止。`session_id` 与任务所属会话不一致（或任务开了黑板却漏传 `session_id`）时会返回明确报错，不会误当作任务不存在。
-- `codebuddy_status`：读取任务状态、最终回复、`git diff --stat` 与 `changed_files`（含 `??` 新建未跟踪文件列表）。省略 `job_id` 列出最近任务；可传 `wait_seconds` 短等。
+- `codebuddy_status`：读取任务状态、最终回复、`git diff --stat` 与 `changed_files`（含 `??` 新建未跟踪文件列表）。默认省略 `job_id` 列出最近任务，核验模式下只返回摘要；可传 `wait_seconds` 短等。
 - `codebuddy_trace(job_id, session_id, types?, offset?, limit?)`：按需读取带时间戳的执行事件。核查执行过程时传 `types: ["cmd","patch","tool","search","error"]`；用返回的 `next_offset` 作为下一页 `offset`（`limit` 默认 30，最大 100）。深度思考阶段会产生节流后的 `think` 事件，可用于确认长思考未卡死。
 - `codebuddy_abort(job_id, session_id, reason?)`：向后台 Runner 发送急停信号并杀掉 CodeBuddy 子进程树，`reason` 会保留在任务错误信息中。
 - `codebuddy_worktree_cleanup(job_id, session_id, force?)`：主代理合并并验证完成果后清理终态任务的独立 worktree。只有用户明确授权丢弃未提交改动时才传 `force: true`。
@@ -51,7 +65,7 @@ explicitly requested CodeBuddy / WorkBuddy Code CLI.
 
 ## Workspace Selection Rules（工作区选择与跨目录拆分规则）
 
-派单前先通过 `open_codebuddy_monitor(session_id=<Conversation ID>)` 确认当前默认权限与权限上限（判断本次有效权限是否为完全权限 `bypassPermissions`），再按以下 4 条规则选择 `cwd`：
+派单前先通过 `codebuddy_status(session_id=<Conversation ID>, include_context=true)` 确认当前默认权限与权限上限（判断本次有效权限是否为完全权限 `bypassPermissions`），再按以下 4 条规则选择 `cwd`：
 
 1. **规则 1｜默认同工作区（基础原则）**：`cwd` 为必填绝对路径，默认优先传入 `<user_information>` 中的当前 Antigravity 对话工作区（`Active Workspaces` / `Command Working Directory`），保持双方处于同一工作区。
 2. **规则 2｜单外部目标显式指定工作区（仅未开启完全权限时适用）**：在受限权限档（`read-only` / `acceptEdits` / `auto`）下，若任务明确只针对当前对话工作区之外的**单一特定目录**（例如独立配置目录或另一个项目目录），可在明确说明目标目录的前提下，将 `cwd` 设为该目标目录的绝对路径。
@@ -63,8 +77,8 @@ explicitly requested CodeBuddy / WorkBuddy Code CLI.
 ## Multi-Model Routing Rules（多模型分派规则）
 
 1. **默认不乱换**：用户未提模型时，严禁传 `model` 或 `include_models: true`，直接沿用侧边栏默认模型。
-2. **用户点名模型 → 查表精准分派**：用户明确指定模型（含多子任务异构分派，如前端用 A 模型、后端用 B 模型）时，先调 `open_codebuddy_monitor(session_id=<Conversation ID>, include_models=true)` 查精确 ID（严禁自己跑 shell `codebuddy --help` 猜），再分别调 `codebuddy_dispatch` 传准确 `model`（同仓库多写者配 `worktree: true` 与 `board_pin` 契约）；官方与本地自定义同名时默认选官方，除非用户明确指定本地模型。
-3. **用户授权自主搭配 → 看定位与倍率选型**：仅当用户明确要求按任务专长帮忙挑/搭配模型时，调 `open_codebuddy_monitor(session_id=<Conversation ID>, include_models=true)` 参考官方定位（描述）与积分倍率（credits）选型，并在派单说明中向用户明示所选模型与倍率。
+2. **用户点名模型 → 查表精准分派**：用户明确指定模型（含多子任务异构分派，如前端用 A 模型、后端用 B 模型）时，先调 `codebuddy_status(session_id=<Conversation ID>, include_context=true, include_models=true)` 查精确 ID（严禁自己跑 shell `codebuddy --help` 猜），再分别调 `codebuddy_dispatch` 传准确 `model`（同仓库多写者配 `worktree: true` 与 `board_pin` 契约）；官方与本地自定义同名时默认选官方，除非用户明确指定本地模型。
+3. **用户授权自主搭配 → 看定位与倍率选型**：仅当用户明确要求按任务专长帮忙挑/搭配模型时，调 `codebuddy_status(session_id=<Conversation ID>, include_context=true, include_models=true)` 参考官方定位（描述）与积分倍率（credits）选型，并在派单说明中向用户明示所选模型与倍率。
 4. **强度与上下文不擅自指定**：除非用户明确指定思考强度（`reasoning_effort`）或上下文长度（`context_window`），严禁主 Agent 擅自传这两个参数（省略即沿用侧边栏默认；目标模型不适配时后端会自动回退为 CLI 默认并在 note 中说明）。
 
 ## 并发写冲突规则

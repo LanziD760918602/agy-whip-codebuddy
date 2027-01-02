@@ -167,7 +167,7 @@ test("resolveCodebuddyLaunchSpec handles CODEBUDDY_BINARY_PATH and Windows npm d
   assert.equal(posixSpec.command, "codebuddy");
 });
 
-test("resolveCodebuddyLaunchSpec Windows PATH fallback resolves .cmd sibling js, cmd.exe shim, and .exe", (t) => {
+test("resolveCodebuddyLaunchSpec Windows PATH fallback resolves .cmd sibling js, rejects standalone batch files, and supports .exe", (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cb-launch-path-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
@@ -196,16 +196,12 @@ test("resolveCodebuddyLaunchSpec Windows PATH fallback resolves .cmd sibling js,
   assert.equal(exeSpec.command, exePath);
   assert.deepEqual(exeSpec.prefixArgs, []);
 
-  // 2) codebuddy.cmd takes precedence over codebuddy.exe, without sibling js -> cmd.exe shim.
+  // Do not pass arbitrary tool arguments through cmd.exe.
   const cmdPath = path.join(dir1, "codebuddy.cmd");
   fs.writeFileSync(cmdPath, "@echo off\r\n", "utf8");
-  const cmdSpec = resolveCodebuddyLaunchSpec({
-    env: { APPDATA: appData, PATH: `${dir1}${path.delimiter}${dir2}` },
-    platform: "win32",
-  });
-  assert.equal(cmdSpec.command, "cmd.exe");
-  assert.deepEqual(cmdSpec.prefixArgs, ["/d", "/s", "/c", cmdPath]);
-  assert.equal(cmdSpec.label, cmdPath);
+  assert.throws(() => resolveCodebuddyLaunchSpec({
+    env: { APPDATA: appData, PATH: dir1 }, platform: "win32",
+  }), /CODEBUDDY_BINARY_PATH/);
 
   // 3) With sibling node_modules/@tencent-ai/codebuddy-code/dist/codebuddy.js -> run directly with node (bypasses ExecutionPolicy).
   const siblingJs = path.join(dir1, "node_modules", "@tencent-ai", "codebuddy-code", "dist", "codebuddy.js");

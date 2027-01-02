@@ -125,6 +125,10 @@ if (prompt.includes("HANG_UNTIL_ABORT")) {
   setTimeout(() => process.exit(0), 3000).unref();
 } else {
   const reply = (isResume ? "whip reply for: " : "fake reply for: ") + prompt.slice(0, 20);
+  const slot = prompt.match(/WRITE_CASE_(\d+)/);
+  if(slot) fs.writeFileSync("task"+slot[1]+".txt","ok\n");
+  if(prompt.includes("CHECK_TASK0")&&!fs.existsSync("task0.txt")) process.exit(2);
+  if(prompt.includes("CHECK_DELIVERY")&&!fs.existsSync("brand-new-file.txt")) process.exit(2);
   if (prompt.includes("WRITE_UNTRACKED")) {
     fs.writeFileSync(path.join(process.cwd(), "brand-new-file.txt"), "brand new content\n", "utf8");
     const trackedFile = path.join(process.cwd(), "tracked.txt");

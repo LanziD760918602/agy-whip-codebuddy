@@ -270,7 +270,7 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
     if (finalized || shutdown || liveJob.cancelRequested) return;
     let signal;
     try {
-      signal = readAbortSignal();
+      signal = liveJob.batchId && Date.now() >= liveJob.batchDeadline ? {reason:"批次预算到期"} : readAbortSignal();
     } catch (error) {
       warn("abort signal read", error);
       return;

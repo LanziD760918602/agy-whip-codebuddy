@@ -269,7 +269,7 @@ export function resolveRequestedModel(requested, catalog) {
     const suggestions = matches.slice(0, 5);
     return {
       ok: false,
-      error: `模型 "${trimmed}" 匹配到多个模型，存在歧义，请传精确 ID。候选：${suggestions.map((m) => m.id).join(", ")}\n提示：可调用 open_codebuddy_monitor(include_models=true) 查看完整模型目录。`,
+      error: `模型 "${trimmed}" 匹配到多个模型，存在歧义，请传精确 ID。候选：${suggestions.map((m) => m.id).join(", ")}\n提示：可调用 codebuddy_status(include_context=true, include_models=true) 查看完整模型目录。`,
       suggestions,
     };
   }
@@ -293,14 +293,14 @@ export function resolveRequestedModel(requested, catalog) {
   const candidateText = suggestions.map((m) => m.id).join(", ") || "无";
   return {
     ok: false,
-    error: `未找到模型 "${trimmed}"。相近候选：${candidateText}\n提示：可调用 open_codebuddy_monitor(include_models=true) 查看完整模型目录。`,
+    error: `未找到模型 "${trimmed}"。相近候选：${candidateText}\n提示：可调用 codebuddy_status(include_context=true, include_models=true) 查看完整模型目录。`,
     suggestions,
   };
 }
 
 export function formatModelCatalogForModel(catalog) {
   if (!catalog || !Array.isArray(catalog.models) || catalog.models.length === 0) {
-    return "模型目录暂不可用（未获取到模型列表）。可稍后重试 open_codebuddy_monitor(include_models=true)，或不传 model 沿用默认模型。";
+    return "模型目录暂不可用（未获取到模型列表）。可稍后重试 codebuddy_status(include_context=true, include_models=true)，或不传 model 沿用默认模型。";
   }
   const models = [...catalog.models].sort((a, b) => Number(isCustomModel(a)) - Number(isCustomModel(b)));
   const customCount = models.filter(isCustomModel).length;

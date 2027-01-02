@@ -127,7 +127,7 @@ export async function runCodebuddyTurn(job, input, {
       });
       // Freeze git snapshot before flipping status, matching upstream runner ordering.
       const [gitInfo, creditsUsed] = await Promise.all([
-        collectGitInfo(job.cwd, job.worktreeBase).catch(() => null),
+        job.batchId && job.permissionMode==="read-only" ? null : collectGitInfo(job.cwd, job.worktreeBase).catch(() => null),
         readSessionCredits(job.cbSessionId).catch(() => undefined),
       ]);
       if (gitInfo) Object.assign(job, gitInfo);

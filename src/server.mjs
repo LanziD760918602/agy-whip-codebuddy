@@ -1,9 +1,10 @@
+import { createBatches } from "./batches.mjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
+import * as host from "./host.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -13,7 +14,7 @@ import {
 } from "./board-store.mjs";
 import {
   AGENT_NAME, CONTEXT_WINDOW_SCHEMA, EFFORT_SCHEMA, LAUNCH_CLAIM_DEADLINE_MS, MAX_MODEL_RESPONSE_CHARS,
-  MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, PERMISSION_MODE_ENUM, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA,
+  MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, PERMISSION_MODE_ENUM, PERMISSION_MODE_RANK, REQUIRED_SESSION_ID, RUNNER_HEARTBEAT_STALE_MS, SESSION_ID_SCHEMA,
   addJobEvent, archiveResponseText, buildTurnResponse, createJobStore, defaultAgentName, findDirectWriteConflict,
   finishJobRecord, isPidAlive, normalizeContextWindowSetting, ownerPid, sliceResponseText, snapshotResponses, summarizeJob,
 } from "./job-store.mjs";
@@ -24,7 +25,7 @@ import {
 } from "./codebuddy-models.mjs";
 import { getCachedCodebuddyHealth, loadCodebuddyHealth } from "./codebuddy-health.mjs";
 import { getCachedCredits, isCreditsStale, loadCodebuddyCredits } from "./codebuddy-credits.mjs";
-import { createUpdateChecker, parseGithubRepoSlug } from "./update-check.mjs";
+
 import { formatJobWorkspace } from "./workspace.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -40,72 +41,15 @@ function parseArg(flag) {
 
 const INSTANCE_ID = `inst_${process.pid}_${crypto.randomBytes(8).toString("hex")}`;
 const store = createJobStore({
-  dataDir: parseArg("--data-dir") ||
-    process.env.PLUGIN_DATA ||
-    path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", path.basename(PLUGIN_ROOT)),
+  dataDir: parseArg("--data-dir") || host.dataDir,
   instanceId: INSTANCE_ID,
 });
 const { DATA_DIR, WORKTREES_DIR } = store;
 const APP_URI = "ui://codebuddy-overseer/monitor.html";
 const PKG_MANIFEST = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8"));
 const VERSION = PKG_MANIFEST.version;
-const updateChecker = createUpdateChecker({
-  dataDir: DATA_DIR,
-  instanceId: INSTANCE_ID,
-  currentVersion: VERSION,
-  repoSlug: parseGithubRepoSlug(PKG_MANIFEST.repository),
-});
+const updateChecker = host.updates({dataDir:DATA_DIR, instanceId:INSTANCE_ID, currentVersion:VERSION}, PKG_MANIFEST);
 const RECONCILE_INTERVAL_MS = 4_000;
-const RECENT_SESSION_ACTIVITY_TTL_MS = 60_000;
-const recentSessionActivities = new Map();
-
-function pruneSessionActivities(nowMs = Date.now()) {
-  for (const [sid, entry] of recentSessionActivities.entries()) {
-    if (nowMs - entry.atMs > RECENT_SESSION_ACTIVITY_TTL_MS) {
-      recentSessionActivities.delete(sid);
-    }
-  }
-}
-
-function recordSessionActivity(sessionId, action, jobId) {
-  if (typeof sessionId !== "string" || !sessionId.trim()) return;
-  const nowMs = Date.now();
-  pruneSessionActivities(nowMs);
-  recentSessionActivities.set(sessionId, {
-    sessionId,
-    action,
-    atMs: nowMs,
-    ...(jobId ? { jobId } : {}),
-  });
-}
-
-function computeSuggestedSession(sessions, allJobs, nowMs = Date.now()) {
-  const runningSessions = sessions.filter((s) => s.runningCount > 0);
-  if (runningSessions.length === 1) {
-    const targetSid = runningSessions[0].sessionId;
-    const runningJob = [...allJobs]
-      .filter((job) => job.sessionId === targetSid && job.status === "running")
-      .sort(compareActivity)[0];
-    return {
-      sessionId: targetSid,
-      reason: "unique_running",
-      ...(runningJob?.jobId ? { jobId: runningJob.jobId } : {}),
-    };
-  }
-  if (runningSessions.length > 1) return null;
-
-  pruneSessionActivities(nowMs);
-  if (recentSessionActivities.size === 1) {
-    const [entry] = recentSessionActivities.values();
-    return {
-      sessionId: entry.sessionId,
-      reason: "recent_activity",
-      ...(entry.jobId ? { jobId: entry.jobId } : {}),
-    };
-  }
-  return null;
-}
-
 let nextReconcileAt = 0;
 
 function reconcileIfNeeded(jobs = store.loadJobs()) {
@@ -242,37 +186,34 @@ function engineSnapshot(jobs, cliHealth = currentCliHealth()) {
   };
 }
 
-function extractSessionId(explicitSessionId, extra) {
-  if (typeof explicitSessionId === "string" && explicitSessionId.trim()) {
-    return explicitSessionId;
-  }
+// Transport session IDs identify connections, not host threads.
+function hostThread(extra) {
   const meta = extra?._meta;
-  const candidate =
-    meta?.["com.google.antigravity/conversationId"] ||
-    meta?.conversationId ||
-    meta?.["com.google.antigravity/sessionId"] ||
-    meta?.sessionId ||
-    extra?.sessionId;
-  return typeof candidate === "string" && candidate.trim() ? candidate : undefined;
-}
-
-function appSessionId(args, extra) {
-  const sessionId = args.session_id ?? extractSessionId(undefined, extra);
-  assertConversationScope(sessionId, extra);
-  return sessionId;
+  const ids = host.threadIds(meta).filter((id) => id != null);
+  if (ids.some((id) => typeof id !== "string" || !id.trim() || id !== ids[0])) {
+    throw new Error("Conflicting or invalid host thread metadata");
+  }
+  return ids[0];
 }
 
 function assertConversationScope(sessionId, extra) {
-  if (sessionId === undefined) return;
-  const meta = extra?._meta;
-  const conversationIds = [meta?.["com.google.antigravity/conversationId"], meta?.conversationId];
-  if (conversationIds.some((id) => typeof id === "string" && id.trim() && id !== sessionId)) {
-    throw new Error("session_id does not match the current conversation");
-  }
+  const host = hostThread(extra);
+  if (host && sessionId !== host) throw new Error("session_id does not match the current conversation");
 }
 
-function buildCompactSnapshot(selectedJobId, sessionId) {
-  const jobs = reconcileIfNeeded();
+function extractSessionId(explicit, extra, optional = false) {
+  const id = explicit ?? hostThread(extra) ?? host.fallbackSession(extra);
+  if (!optional && !id) throw new Error("缺少 session_id，无法确定任务属于哪个会话");
+  assertConversationScope(id, extra);
+  return id;
+}
+
+function appSessionId(args, extra) {
+  return extractSessionId(args.session_id, extra, true);
+}
+
+function buildCompactSnapshot(selectedJobId, sessionId, locked) {
+  const jobs = reconcileIfNeeded().filter((job) => !locked || job.sessionId === sessionId);
   const sessionJobs = sessionId ? jobs.filter((job) => job.sessionId === sessionId) : [];
   const target = sessionJobs.find((job) => job.jobId === selectedJobId) ?? sessionJobs[0];
   const board = sessionId ? readBoard(DATA_DIR, sessionId) : null;
@@ -287,11 +228,13 @@ function buildCompactSnapshot(selectedJobId, sessionId) {
       all: jobs.length,
     },
     settings: store.refreshSettings(),
-    jobs: sessionJobs.slice(0, 20).map((job) => summarizeJob(job, false)),
+    jobs: sessionJobs.sort(runningFirst).slice(0, 20).map((job) => summarizeJob(job, false)),
     selectedJob: target ? { ...summarizeJob(target, false), events: [] } : null,
     board: board ? { seq: board.seq, pinCount: board.pins.length, messageCount: board.messages.length } : null,
   };
 }
+
+function runningFirst(a,b) { return Number(b.status === "running") - Number(a.status === "running"); }
 
 function compareActivity(a, b) {
   return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
@@ -333,11 +276,13 @@ function buildSessionDirectory(allJobs) {
   }));
 }
 
-async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
+async function buildAppSnapshot(extra, selectedJobId, refreshGit, scope, sessionId,
   { includePrompts = false, includeResponses = false, allJobs = reconcileIfNeeded(), cliHealth } = {}) {
+  const locked = Boolean(hostThread(extra));
+  if (locked) allJobs = allJobs.filter((job) => job.sessionId === sessionId);
   const sessionJobs = sessionId ? allJobs.filter((job) => job.sessionId === sessionId) : [];
   const effectiveScope = scope === "session" ? "session" : "all";
-  const scopedJobs = effectiveScope === "session" ? sessionJobs : allJobs;
+  const scopedJobs = [...(effectiveScope === "session" ? sessionJobs : allJobs)].sort(runningFirst);
   const target =
     (selectedJobId ? scopedJobs.find((j) => j.jobId === selectedJobId && (!j.sessionId || j.sessionId === sessionId)) : null) ||
     sessionJobs[0] ||
@@ -347,7 +292,7 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
   if (target) {
     const targetWorkspace = formatJobWorkspace(target, { includePaths: true });
     let liveWorktreeDiff = null;
-    if (refreshGit && (targetWorkspace.kind === "direct" || targetWorkspace.kind === "worktree")) {
+    if (refreshGit && !(target.batchId && target.permissionMode==="read-only") && (targetWorkspace.kind === "direct" || targetWorkspace.kind === "worktree")) {
       liveWorktreeDiff = await collectGitInfo(targetWorkspace.copyPath, target.worktreeBase);
     }
     selectedJob = {
@@ -370,20 +315,21 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
 
   const settings = store.refreshSettings();
   const health = cliHealth || currentCliHealth();
-  const sessions = buildSessionDirectory(allJobs);
-  const suggestedSession = sessionId ? null : computeSuggestedSession(sessions, allJobs);
+  const sessions = buildSessionDirectory(allJobs).filter((s) => !locked || s.sessionId === sessionId);
   return {
     version: VERSION,
     engine: engineSnapshot(allJobs, health),
     cliHealth: health,
     activeSessionId: sessionId,
-    suggestedSession,
     scope: effectiveScope,
     counts: {
       session: sessionJobs.length,
       all: allJobs.length,
     },
     sessions,
+    threadLocked: locked,
+    batch: sessionId ? batches.panel(sessionId,sessionJobs) : null,
+    suggestedSession: sessionId ? null : host.computeSuggestedSession(sessions,allJobs),
     settings,
     jobs: scopedJobs.slice(0, 40).map((job) => {
       const isCurrentSession = Boolean(sessionId && job.sessionId === sessionId);
@@ -396,7 +342,7 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
         delete summary.worktreePath;
         delete summary.originRepoRoot;
       }
-      const canDelete = job.status !== "running" && !job.worktreePath;
+      const canDelete = isCurrentSession && !job.batchId && job.status !== "running" && !job.worktreePath;
       return { ...summary, workspace, canDelete };
     }),
     selectedJob,
@@ -472,13 +418,21 @@ function formatJobReplyForModel(job, extraNote = "") {
     : (job.lastResponse || "");
 
   if (job.status === "running") {
+    const pid = ownerPid(job.ownerInstanceId);
+    const runner = job.launchNonce ? "等待接管" : !pid ? "未知" : isPidAlive(pid) ? "存活" : "已退出";
+    const beat = store.latestHeartbeatMs(job);
+    const age = Date.now() - beat;
+    const heartbeat = Number.isFinite(beat)
+      ? `${new Date(beat).toISOString()}（${Math.max(0, Math.floor(age / 1000))} 秒前）${age > RUNNER_HEARTBEAT_STALE_MS ? "，已停滞" : ""}`
+      : "暂无记录";
+    lines.push(`Runner: ${runner} | 最近心跳: ${heartbeat}`);
     const script = path.join(PLUGIN_ROOT, "scripts", "wait-job.mjs");
     const startedMs = Date.parse(job.startedAt);
     const elapsedSec = Number.isFinite(startedMs) ? Math.max(0, Math.round((Date.now() - startedMs) / 1000)) : 0;
     const lastEv = Array.isArray(job.events) && job.events.length ? job.events[job.events.length - 1] : null;
     const lastText = lastEv ? `，最新事件 [${lastEv.type}] ${String(lastEv.text || "").slice(0, 120)}` : "";
     lines.push(
-      `\n任务仍在后台执行（已运行 ${elapsedSec}s${lastText}）。请用 run_command 异步运行以下命令（WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600），收到完成通知后调用一次 codebuddy_status。`,
+      `\n任务记录为 running（已运行 ${elapsedSec}s${lastText}）。 ${host.waitHint}`,
       `node ${quoteWaitArg(script)} --data-dir ${quoteWaitArg(DATA_DIR)} --job ${quoteWaitArg(job.jobId)} --whip ${job.whipCount}`
     );
   } else if (job.status === "completed") {
@@ -512,12 +466,16 @@ function textResult(text, isError = false) {
 const PERMISSION_DOWNGRADE_NOTE = (mode) => `注意：请求的权限档位超出侧边栏权限上限，已强制降级为 ${mode}`;
 const mergeNotes = (...notes) => notes.filter(Boolean).join("；");
 
-async function resolveModelArg(modelArg) {
+async function modelCatalog() {
   let catalog = getCachedModelCatalog();
   if (catalog.source === "loading") {
     catalog = await loadCodebuddyModelCatalog().catch(() => getCachedModelCatalog());
   }
-  return resolveRequestedModel(modelArg, catalog);
+  return catalog;
+}
+
+async function resolveModelArg(modelArg) {
+  return resolveRequestedModel(modelArg, await modelCatalog());
 }
 
 async function resolveEffortAndContext(rawEffort, rawContextWindow, effectiveModel) {
@@ -525,10 +483,7 @@ async function resolveEffortAndContext(rawEffort, rawContextWindow, effectiveMod
   let effectiveEffort = typeof rawEffort === "string" ? rawEffort : "";
   let effectiveContextWindow = normalizeContextWindowSetting(rawContextWindow);
   if (effectiveModel && (effectiveEffort.trim() || String(rawContextWindow || "").trim())) {
-    let catalog = getCachedModelCatalog();
-    if (catalog.source === "loading") {
-      catalog = await loadCodebuddyModelCatalog().catch(() => getCachedModelCatalog());
-    }
+    const catalog = await modelCatalog();
     const effortRes = resolveEffectiveEffort(effectiveEffort, effectiveModel, catalog);
     const ctxRes = resolveEffectiveContextWindow(rawContextWindow, effectiveModel, catalog);
     effectiveEffort = effortRes.effort;
@@ -578,117 +533,49 @@ server.registerTool(
   {
     title: "CodeBuddy 监工",
     description:
-      "Use ONLY when the user explicitly asks to open or use CodeBuddy / WorkBuddy Code CLI. Open or refresh the CodeBuddy Overseer monitor panel in the Antigravity side pane or sidebar, scoped to the current Antigravity conversation when session_id is provided.",
+      "Use ONLY when the user explicitly asks to open or use CodeBuddy / WorkBuddy Code CLI. Open or refresh the CodeBuddy Overseer monitor panel in the host side pane or sidebar, scoped to the current host conversation when session_id is provided.",
     inputSchema: {
       session_id: SESSION_ID_SCHEMA
-        .describe("Current Antigravity Conversation ID so the side pane displays only this session's jobs by default."),
+        .describe("Current host Conversation ID so the side pane displays only this session's jobs by default."),
       job_id: z.string().optional().describe("Optional job_id to focus in the monitor UI"),
       include_models: z.boolean().optional().describe("Set true ONLY when selecting or comparing specific CodeBuddy models (e.g. multi-model task routing); omit or false by default to avoid extra context."),
     },
     _meta: {
       ui: { resourceUri: APP_URI },
-      "com.google.antigravity/ui": {
-        entrypoints: [
-          { type: "aux_pane", title: "CodeBuddy 监工" },
-          { type: "global", title: "CodeBuddy 监工" },
-        ],
-      },
+      ...host.entry,
     },
   },
   async (args, extra) => {
-    const sid = extractSessionId(args.session_id, extra);
-    assertConversationScope(sid, extra);
-    if (sid) recordSessionActivity(sid, "monitor", args.job_id);
-    const snap = buildCompactSnapshot(args.job_id, sid);
+    const sid = extractSessionId(args.session_id, extra, true);
+    if (sid) host.recordSessionActivity(sid,"monitor",args.job_id);
+    const snap = buildCompactSnapshot(args.job_id, sid, Boolean(hostThread(extra)));
     const s = snap.settings;
     const summary = `CodeBuddy 监工面板已刷新 | 默认配置: ${s.model || "跟随 CodeBuddy 默认模型"} (effort=${s.reasoningEffort || "默认"}${s.contextWindow ? `, ctx=${s.contextWindow}` : ""}, 权限=${s.permissionMode}, 上限=${s.permissionCeiling}) | 本会话任务: ${snap.counts.session} / 全部: ${snap.counts.all} (施工中: ${snap.engine.runningJobs})`;
+    const panelText = sid ? summary + "\nsession_id: " + sid : summary;
     if (args.include_models === true) {
-      let catalog = getCachedModelCatalog();
-      if (catalog.source === "loading") {
-        catalog = await loadCodebuddyModelCatalog().catch(() => getCachedModelCatalog());
-      }
+      const catalog = await modelCatalog();
       return {
-        content: [{ type: "text", text: `${summary}\n${formatModelCatalogForModel(catalog)}` }],
+        content: [{ type: "text", text: `${panelText}\n${formatModelCatalogForModel(catalog)}` }],
         structuredContent: { ...snap, models: catalog.models },
       };
     }
     return {
-      content: [{ type: "text", text: summary }],
+      content: [{ type: "text", text: panelText }],
       structuredContent: snap,
     };
   }
 );
 
-server.registerTool(
-  "codebuddy_dispatch",
-  {
-    title: "派活给 CodeBuddy",
-    description:
-      "Use ONLY when the user explicitly asks to send a task to or collaborate with CodeBuddy / WorkBuddy Code CLI (`codebuddy` / `cbc`). Dispatch a new task to headless CodeBuddy Code CLI (`codebuddy -p`). Pass session_id (the current Antigravity Conversation ID) so the task stays scoped to this session in the sidebar monitor and blackboard.",
-    inputSchema: {
-      prompt: z.string().min(1).describe("Detailed, structured task specification for CodeBuddy."),
-      session_id: REQUIRED_SESSION_ID
-        .describe("Current Antigravity Conversation ID to isolate this job to the active session."),
-      title: z.string().optional().describe("Short human-readable title shown in the sidebar monitor."),
-      agent_name: AGENT_NAME.optional().describe("Role name for this worker in the monitor and blackboard."),
-      enable_board: z.boolean().optional().describe("Enable the conversation blackboard for this worker. Defaults to true."),
-      worktree: z.boolean().optional().describe("Run writable jobs in a detached Git worktree created from HEAD."),
-      cwd: REQUIRED_ABSOLUTE_CWD.describe(
-        "Required absolute working directory path for CodeBuddy. Default to the current Antigravity Active Workspace; under restricted modes (non-bypassPermissions), set an explicit target directory or split multi-directory tasks into separate jobs; under bypassPermissions, keep the current Antigravity Active Workspace."
-      ),
-      permission_mode: PERMISSION_MODE_ENUM.optional().describe(
-        "read-only (read/search + isolated blackboard MCP only, parallel-safe), acceptEdits (file edits auto-approved), auto (default, AI auto-approves regular prompts), bypassPermissions (skip regular approvals, CLI HIGH/CRITICAL guard retained; needs ceiling allowance). Capped by sidebar permission ceiling."
-      ),
-      model: z.string().optional().describe("Optional one-off model override (exact ID or official name; call open_codebuddy_monitor(include_models=true) for full list); omit to use saved/CLI default."),
-      reasoning_effort: EFFORT_SCHEMA.optional().describe(
-        "Optional one-off reasoning effort override (minimal|low|medium|high|xhigh|max or empty); omit to follow saved default."
-      ),
-      context_window: CONTEXT_WINDOW_SCHEMA.optional().describe(
-        "Optional one-off context window budget (--context-window, e.g. 300k, 600k, 1m, max); omit to use saved/CLI default."
-      ),
-      max_turns: z.number().int().min(1).max(200).optional().describe("Optional max agent turns per CLI run (--max-turns, 1-200)."),
-      autocompact: z.string().trim().max(32).optional().describe("Optional autocompact threshold (--autocompact); omitted or 'auto' uses CLI default."),
-      wait_seconds: z
-        .number()
-        .min(0)
-        .max(50)
-        .optional()
-        .describe("Max seconds to wait synchronously before returning an async running handle (default from settings, usually 25)."),
-    },
-  },
-  async (args, extra) => {
-    const sid = extractSessionId(args.session_id, extra);
-    assertConversationScope(sid, extra);
+function startJob(args, sid, effectivePermissionMode, effectiveModel, effectiveEffort = "", effectiveContextWindow = "", downgraded = false) {
     const resolvedCwd = path.resolve(args.cwd);
-    if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
-      return textResult(`工作目录不存在或不是目录: ${resolvedCwd}`, true);
-    }
-    let modelNote = "";
-    let resolvedModelId;
-    if (args.model !== undefined && args.model.trim()) {
-      const resolved = await resolveModelArg(args.model.trim());
-      if (!resolved.ok) return textResult(resolved.error, true);
-      resolvedModelId = resolved.modelId;
-      modelNote = resolved.note || "";
-    }
-
-    const settings = store.refreshSettings();
-    const { permissionMode: effectivePermissionMode, downgraded } = store.enforcePermissionCeiling(
-      args.permission_mode ?? settings.permissionMode
-    );
-
-    const effectiveModel = resolvedModelId !== undefined ? resolvedModelId : (args.model !== undefined ? args.model : settings.model || "").trim();
-    const rawEffort = args.reasoning_effort !== undefined ? args.reasoning_effort : (settings.reasoningEffort || "");
-    const rawContextWindow = args.context_window !== undefined ? args.context_window : (settings.contextWindow || "");
-    const { effectiveEffort, effectiveContextWindow, fallbackNotes } = await resolveEffortAndContext(rawEffort, rawContextWindow, effectiveModel);
-    const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
     const worktree = Boolean(args.worktree);
 
-    const jobId = `cb_${crypto.randomBytes(8).toString("hex")}`;
+    const jobId = args.reservedId ?? `cb_${crypto.randomBytes(8).toString("hex")}`;
     const launchNonce = crypto.randomBytes(12).toString("hex");
     const now = new Date().toISOString();
     const job = {
       jobId,
+      batchId: args.batchId, batchDeadline: args.batchDeadline, pinnedBase: args.pinnedBase,
       sessionId: sid,
       agentName: args.agent_name ?? defaultAgentName(jobId),
       enableBoard: args.enable_board !== false && Boolean(sid),
@@ -733,6 +620,7 @@ server.registerTool(
         ...(args.autocompact !== undefined ? { autocompact: args.autocompact } : {}),
       });
       store.updateJobs((jobs) => {
+        if (jobs.some(j => j.jobId === jobId)) throw Error("Duplicate job");
         conflict = findDirectWriteConflict(jobs, {
           cwd: resolvedCwd, permissionMode: effectivePermissionMode, worktree,
         });
@@ -747,43 +635,57 @@ server.registerTool(
       });
     } catch (error) {
       cleanupJobSidecar(() => store.removeTurnInput(jobId, 0, launchNonce));
-      return textResult(error.message, true);
+      throw error;
     }
 
+    host.recordSessionActivity(sid,"task",job.jobId);
     const launchFailed = launchRunner(job);
-    recordSessionActivity(sid, "dispatch", jobId);
-    if (!launchFailed && waitSec > 0) await store.waitForTurnCompletion(jobId, 0, waitSec);
-
-    const extraNote = mergeNotes(downgraded ? PERMISSION_DOWNGRADE_NOTE(effectivePermissionMode) : "", modelNote, ...fallbackNotes);
-    const latest = findJob(jobId, sid);
-    return textResult(formatJobReplyForModel(latest || job, extraNote), launchFailed);
-  }
-);
+    return { job, launchFailed };
+}
 
 server.registerTool(
-  "codebuddy_whip",
+  "codebuddy_dispatch",
   {
-    title: "抽鞭子返工",
+    title: "派活给 CodeBuddy",
     description:
-      "Send follow-up review feedback or rework instructions on an existing CodeBuddy session via `codebuddy --resume`. Reapplies the permission ceiling, increments whip_count, and supports async anti-timeout waiting.",
+      "Use ONLY when the user explicitly asks to send a task to or collaborate with CodeBuddy / WorkBuddy Code CLI (`codebuddy` / `cbc`). Dispatch a new task to headless CodeBuddy Code CLI (`codebuddy -p`). Pass session_id (the current host Conversation ID) so the task stays scoped to this session in the sidebar monitor and blackboard.",
     inputSchema: {
-      job_id: z.string().describe("The job_id previously returned by codebuddy_dispatch."),
-      session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the job lookup."),
-      prompt: z.string().min(1).describe("Specific bugs, failing tests, diff issues, and required fixes."),
-      permission_mode: PERMISSION_MODE_ENUM.optional().describe("Optional permission mode for this rework turn (capped by ceiling)."),
-      model: z.string().optional().describe("Optional model override for this rework turn."),
-      reasoning_effort: EFFORT_SCHEMA.optional().describe("Optional effort override for this rework turn."),
+      prompt: z.string().min(1).describe("Detailed, structured task specification for CodeBuddy."),
+      session_id: SESSION_ID_SCHEMA
+        .describe("Provide the current host thread ID unless supplied by the host."),
+      title: z.string().optional().describe("Short human-readable title shown in the sidebar monitor."),
+      agent_name: AGENT_NAME.optional().describe("Role name for this worker in the monitor and blackboard."),
+      enable_board: z.boolean().optional().describe("Enable the conversation blackboard for this worker. Defaults to true."),
+      worktree: z.boolean().optional().describe("Run writable jobs in a detached Git worktree created from HEAD."),
+      cwd: REQUIRED_ABSOLUTE_CWD.describe(
+        "Required absolute working directory path for CodeBuddy. Default to the current workspace; under restricted modes (non-bypassPermissions), set an explicit target directory or split multi-directory tasks into separate jobs; under bypassPermissions, keep the current workspace."
+      ),
+      permission_mode: PERMISSION_MODE_ENUM.optional().describe(
+        "read-only (read/search + isolated blackboard MCP only, parallel-safe), acceptEdits (file edits auto-approved), auto (default, AI auto-approves regular prompts), bypassPermissions (skip regular approvals, CLI HIGH/CRITICAL guard retained; needs ceiling allowance). Capped by sidebar permission ceiling."
+      ),
+      model: z.string().optional().describe("Optional one-off model override (exact ID or official name; call codebuddy_status(include_context=true, include_models=true) for full list); omit to use saved/CLI default."),
+      reasoning_effort: EFFORT_SCHEMA.optional().describe(
+        "Optional one-off reasoning effort override (minimal|low|medium|high|xhigh|max or empty); omit to follow saved default."
+      ),
       context_window: CONTEXT_WINDOW_SCHEMA.optional().describe(
         "Optional one-off context window budget (--context-window, e.g. 300k, 600k, 1m, max); omit to use saved/CLI default."
       ),
-      max_turns: z.number().int().min(1).max(200).optional().describe("Optional max agent turns (--max-turns, 1-200)."),
+      max_turns: z.number().int().min(1).max(200).optional().describe("Optional max agent turns per CLI run (--max-turns, 1-200)."),
       autocompact: z.string().trim().max(32).optional().describe("Optional autocompact threshold (--autocompact); omitted or 'auto' uses CLI default."),
-      wait_seconds: z.number().min(0).max(50).optional().describe("Max seconds to wait synchronously (default 25)."),
+      wait_seconds: z
+        .number()
+        .min(0)
+        .max(50)
+        .optional()
+        .describe("Max seconds to wait synchronously before returning an async running handle (default from settings, usually 25)."),
     },
   },
   async (args, extra) => {
     const sid = extractSessionId(args.session_id, extra);
-    assertConversationScope(sid, extra);
+    const resolvedCwd = path.resolve(args.cwd);
+    if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
+      return textResult(`工作目录不存在或不是目录: ${resolvedCwd}`, true);
+    }
     let modelNote = "";
     let resolvedModelId;
     if (args.model !== undefined && args.model.trim()) {
@@ -793,14 +695,30 @@ server.registerTool(
       modelNote = resolved.note || "";
     }
 
-    const preTarget = store.loadJobs().find((j) => j.jobId === args.job_id);
-    const preModel = resolvedModelId !== undefined ? resolvedModelId : (args.model !== undefined ? args.model.trim() : (preTarget?.model || ""));
-    const rawEffort = args.reasoning_effort !== undefined ? args.reasoning_effort : (preTarget?.reasoningEffort || "");
-    const rawContextWindow = args.context_window !== undefined ? args.context_window : (preTarget?.contextWindow || "");
-    const { effectiveEffort, effectiveContextWindow, fallbackNotes } = await resolveEffortAndContext(rawEffort, rawContextWindow, preModel);
-
     const settings = store.refreshSettings();
+    const { permissionMode: effectivePermissionMode, downgraded } = store.enforcePermissionCeiling(
+      args.permission_mode ?? settings.permissionMode
+    );
 
+    const effectiveModel = resolvedModelId !== undefined ? resolvedModelId : (args.model !== undefined ? args.model : settings.model || "").trim();
+    const rawEffort = args.reasoning_effort !== undefined ? args.reasoning_effort : (settings.reasoningEffort || "");
+    const rawContextWindow = args.context_window !== undefined ? args.context_window : (settings.contextWindow || "");
+    const { effectiveEffort, effectiveContextWindow, fallbackNotes } = await resolveEffortAndContext(rawEffort, rawContextWindow, effectiveModel);
+    const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
+    let launched;
+    try { launched = startJob(args,sid,effectivePermissionMode,effectiveModel,effectiveEffort,effectiveContextWindow,downgraded); }
+    catch (error) {return textResult(error.message,true);}
+    const {job,launchFailed} = launched;
+    const {jobId} = job;
+    if (!launchFailed && waitSec > 0) await store.waitForTurnCompletion(jobId, 0, waitSec);
+
+    const extraNote = mergeNotes(downgraded ? PERMISSION_DOWNGRADE_NOTE(effectivePermissionMode) : "", modelNote, ...fallbackNotes);
+    const latest = findJob(jobId, sid);
+    return textResult(formatJobReplyForModel(latest || job, extraNote), launchFailed);
+  }
+);
+
+function startWhip(args,sid,effectiveEffort,effectiveContextWindow,resolvedModelId) {
     const launchNonce = crypto.randomBytes(12).toString("hex");
     let job;
     let nextWhip;
@@ -815,6 +733,7 @@ server.registerTool(
           rejection = textResult(`任务 ${args.job_id} 属于其他会话，请传入正确的 session_id`, true);
           return;
         }
+        if (target.batchId !== args.batchId) throw Error("请从所属批次返工");
         let message;
         if (!target.cbSessionId) {
           message = `任务 ${args.job_id} 尚无 CodeBuddy 会话 ID，无法续接返工。`;
@@ -893,9 +812,57 @@ server.registerTool(
     }
     if (!job) return rejection;
 
-    const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
+
+    host.recordSessionActivity(sid,"task",job.jobId);
     const launchFailed = launchRunner(job);
-    recordSessionActivity(job.sessionId || sid, "whip", job.jobId);
+    return {job,nextWhip,launchFailed,downgraded};
+}
+
+server.registerTool(
+  "codebuddy_whip",
+  {
+    title: "抽鞭子返工",
+    description:
+      "Send follow-up review feedback or rework instructions on an existing CodeBuddy session via `codebuddy --resume`. Reapplies the permission ceiling, increments whip_count, and supports async anti-timeout waiting.",
+    inputSchema: {
+      job_id: z.string().describe("The job_id previously returned by codebuddy_dispatch."),
+      session_id: SESSION_ID_SCHEMA.describe("Current host thread ID (omit only when host supplies it) to scope the job lookup."),
+      prompt: z.string().min(1).describe("Specific bugs, failing tests, diff issues, and required fixes."),
+      permission_mode: PERMISSION_MODE_ENUM.optional().describe("Optional permission mode for this rework turn (capped by ceiling)."),
+      model: z.string().optional().describe("Optional model override for this rework turn."),
+      reasoning_effort: EFFORT_SCHEMA.optional().describe("Optional effort override for this rework turn."),
+      context_window: CONTEXT_WINDOW_SCHEMA.optional().describe(
+        "Optional one-off context window budget (--context-window, e.g. 300k, 600k, 1m, max); omit to use saved/CLI default."
+      ),
+      max_turns: z.number().int().min(1).max(200).optional().describe("Optional max agent turns (--max-turns, 1-200)."),
+      autocompact: z.string().trim().max(32).optional().describe("Optional autocompact threshold (--autocompact); omitted or 'auto' uses CLI default."),
+      wait_seconds: z.number().min(0).max(50).optional().describe("Max seconds to wait synchronously (default 25)."),
+    },
+  },
+  async (args, extra) => {
+    const sid = extractSessionId(args.session_id, extra);
+    let modelNote = "";
+    let resolvedModelId;
+    if (args.model !== undefined && args.model.trim()) {
+      const resolved = await resolveModelArg(args.model.trim());
+      if (!resolved.ok) return textResult(resolved.error, true);
+      resolvedModelId = resolved.modelId;
+      modelNote = resolved.note || "";
+    }
+
+    const preTarget = store.loadJobs().find((j) => j.jobId === args.job_id);
+    if (preTarget?.batchId) return textResult("批次任务请用 codebuddy_batch 的 rework 操作，避免跳过验收。",true);
+    const preModel = resolvedModelId !== undefined ? resolvedModelId : (args.model !== undefined ? args.model.trim() : (preTarget?.model || ""));
+    const rawEffort = args.reasoning_effort !== undefined ? args.reasoning_effort : (preTarget?.reasoningEffort || "");
+    const rawContextWindow = args.context_window !== undefined ? args.context_window : (preTarget?.contextWindow || "");
+    const { effectiveEffort, effectiveContextWindow, fallbackNotes } = await resolveEffortAndContext(rawEffort, rawContextWindow, preModel);
+
+    const settings = store.refreshSettings();
+
+    const turn = startWhip(args,sid,effectiveEffort,effectiveContextWindow,resolvedModelId);
+    if (turn.isError) return turn;
+    const {job,nextWhip,launchFailed,downgraded} = turn;
+    const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
     if (!launchFailed && waitSec > 0) await store.waitForTurnCompletion(job.jobId, nextWhip, waitSec);
 
     const extraNote = mergeNotes(downgraded ? PERMISSION_DOWNGRADE_NOTE(job.permissionMode) : "", modelNote, ...fallbackNotes);
@@ -904,6 +871,28 @@ server.registerTool(
   }
 );
 
+async function statusContext(sid, jobs, includeModels, jobText) {
+  const { model, reasoningEffort, contextWindow, permissionMode, permissionCeiling, revision } = store.loadSettingsStrict();
+  const settings = { model, reasoningEffort, contextWindow, permissionMode, permissionCeiling, revision };
+  const { status, installed, loggedIn } = currentCliHealth();
+  const cli = { status, installed, loggedIn };
+  const engine = engineSnapshot(jobs, cli);
+  const counts = { session: jobs.filter(job => job.sessionId === sid).length, all: jobs.length };
+  const structuredContent = { activeSessionId: sid, settings, counts, engine, cli };
+  const lines = [
+    `session_id: ${sid} | 默认模型: ${model || "跟随 CLI"} (effort=${reasoningEffort || "默认"}, ctx=${contextWindow || "默认"})`,
+    `权限: ${permissionMode} | 上限: ${permissionCeiling} | revision: ${revision}`,
+    `CLI: ${status} (installed=${installed}, loggedIn=${loggedIn}) | 本会话任务: ${counts.session} / 全部: ${counts.all} (施工中: ${engine.runningJobs})`,
+  ];
+  if (includeModels) {
+    const catalog = await modelCatalog();
+    lines.push(formatModelCatalogForModel(catalog));
+    structuredContent.models = catalog.models;
+  }
+  if (jobText) lines.push(jobText);
+  return { ...textResult(lines.join("\n")), structuredContent };
+}
+
 server.registerTool(
   "codebuddy_status",
   {
@@ -911,8 +900,10 @@ server.registerTool(
     description:
       "Check job status and read the final CodeBuddy response and git diff summary. Omit job_id to list recent jobs. Use codebuddy_trace to inspect execution events.",
     inputSchema: {
+      include_context: z.boolean().optional().describe("Verify current session, defaults, permissions, CLI and counts without UI. Replaces the list or accompanies a specific job."),
+      include_models: z.boolean().optional().describe("Include context and the compact model catalog without UI only when selecting models."),
       job_id: z.string().optional().describe("Specific job_id to inspect; omit to list recent jobs."),
-      session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the lookup or list."),
+      session_id: SESSION_ID_SCHEMA.describe("Current host thread ID (omit only when host supplies it) to scope the lookup or list."),
       wait_seconds: z
         .number()
         .min(0)
@@ -923,10 +914,16 @@ server.registerTool(
   },
   async (args, extra) => {
     const sid = extractSessionId(args.session_id, extra);
-    assertConversationScope(sid, extra);
-    const jobs = reconcileIfNeeded();
+    const verify = args.include_context === true || args.include_models === true;
+    const locked = verify && Boolean(hostThread(extra));
+    const readJobs = () => {
+      const jobs = store.loadJobsStrict();
+      return locked ? jobs.filter(job => job.sessionId === sid) : jobs;
+    };
+    let jobs = verify ? readJobs() : reconcileIfNeeded();
     if (!args.job_id) {
-      const list = sid ? jobs.filter((job) => job.sessionId === sid) : jobs;
+      if (verify) return statusContext(sid, jobs, args.include_models);
+      const list = jobs.filter((job) => job.sessionId === sid).sort(runningFirst);
       const listText =
         list.length === 0
           ? sid
@@ -948,9 +945,11 @@ server.registerTool(
     let latest = job;
     if (job.status === "running" && (args.wait_seconds ?? 0) > 0) {
       await store.waitForTurnCompletion(job.jobId, job.whipCount, args.wait_seconds);
-      latest = findJob(job.jobId, sid) || job;
+      jobs = verify ? readJobs() : store.loadJobs();
+      latest = findScopedJob(jobs, job.jobId, sid) || job;
     }
-    return textResult(formatJobReplyForModel(latest));
+    const reply = formatJobReplyForModel(latest);
+    return verify ? statusContext(sid, jobs, args.include_models, reply) : textResult(reply);
   }
 );
 
@@ -961,7 +960,7 @@ server.registerTool(
     description: "Read retained execution events for a job in chronological order. Filter by event types and paginate with next_offset.",
     inputSchema: {
       job_id: z.string().trim().min(1).describe("The job_id to inspect."),
-      session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the lookup."),
+      session_id: SESSION_ID_SCHEMA.describe("Current host thread ID (omit only when host supplies it) to scope the lookup."),
       types: z.array(z.string().trim().min(1)).optional()
         .describe("Include only these types, e.g. cmd, patch, tool, search, error, done, abort, whip, worktree, dispatch."),
       offset: z.number().int().min(0).optional().describe("Number of matching events to skip (default 0)."),
@@ -971,7 +970,6 @@ server.registerTool(
   async (args, extra) => {
     const { job_id, types, offset = 0, limit = 30 } = args;
     const sid = extractSessionId(args.session_id, extra);
-    assertConversationScope(sid, extra);
     const job = findJob(job_id, sid);
     if (!job) return jobNotFound(job_id);
     const typeFilter = types ? new Set(types) : null;
@@ -994,14 +992,13 @@ server.registerTool(
     description: "Request a running CodeBuddy task to stop via its detached runner (kills the CLI process tree).",
     inputSchema: {
       job_id: z.string().describe("Running job_id to abort."),
-      session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the lookup."),
+      session_id: SESSION_ID_SCHEMA.describe("Current host thread ID (omit only when host supplies it) to scope the lookup."),
       reason: z.string().optional().describe("Reason for aborting."),
       whip_count: z.number().int().min(0).optional(),
     },
   },
   async (args, extra) => {
     const sid = extractSessionId(args.session_id, extra);
-    assertConversationScope(sid, extra);
     const result = abortJob(args.job_id, sid, args.reason || "Cancelled by overseer", args.whip_count);
     return result ? textResult(result.message, !result.ok) : jobNotFound(args.job_id);
   }
@@ -1017,12 +1014,12 @@ server.registerTool("codebuddy_worktree_cleanup", {
   },
 }, async ({ job_id, session_id, force }, extra) => {
   const sid = extractSessionId(session_id, extra);
-  assertConversationScope(sid, extra);
   let job;
   let rejection = jobNotFound(job_id);
   store.updateJobs((jobs) => {
     const target = findScopedJob(jobs, job_id, sid);
     if (!target) return;
+    if (target.batchId) {rejection = textResult("批次结束前禁止清理",true); return;}
     if (target.status === "running" ||
         (target.worktreePreparing && store.isJobOwnerAlive(target)) ||
         isPidAlive(ownerPid(target.worktreeCleanupOwner))) {
@@ -1092,7 +1089,7 @@ server.registerTool("board_post", {
 }, ({ session_id, from = "overseer", ...message }, extra) => {
   assertConversationScope(session_id, extra);
   const { seq } = postBoardMessage(DATA_DIR, session_id, { ...message, from });
-  recordSessionActivity(session_id, "board_post");
+  host.recordSessionActivity(session_id,"board");
   return textResult(JSON.stringify({ seq }));
 });
 
@@ -1102,7 +1099,7 @@ server.registerTool("board_pin", {
 }, ({ session_id, ...pin }, extra) => {
   assertConversationScope(session_id, extra);
   const { key } = upsertBoardPin(DATA_DIR, session_id, { ...pin, updatedBy: "overseer" });
-  recordSessionActivity(session_id, "board_pin");
+  host.recordSessionActivity(session_id,"board");
   return textResult(JSON.stringify({ key }));
 });
 
@@ -1187,7 +1184,7 @@ server.registerTool(
   async (args, extra) => {
     const sid = appSessionId(args, extra);
     const allJobs = reconcileIfNeeded();
-    const snap = await buildAppSnapshot(
+    const snap = await buildAppSnapshot(extra,
       args?.job_id,
       Boolean(args?.refresh_git),
       args.scope ?? "session",
@@ -1210,7 +1207,7 @@ server.registerTool(
   async (args, extra) => {
     const sid = appSessionId(args, extra);
     await loadCodebuddyModelCatalog({ force: true });
-    const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
+    const snap = await buildAppSnapshot(extra, args.selected_job_id, false, args.scope ?? "session", sid);
     return { content: [{ type: "text", text: "models refreshed" }], structuredContent: snap };
   }
 );
@@ -1227,10 +1224,10 @@ server.registerTool(
     const sid = appSessionId(args, extra);
     const health = await loadCodebuddyHealth({ force: true });
     if (health.installed) await loadCodebuddyModelCatalog({ force: true }).catch(() => {});
-    const snap = await buildAppSnapshot(
+    const snap = await buildAppSnapshot(extra,
       args.selected_job_id,
       false,
-      args.scope || (sid ? "session" : "all"),
+      args.scope ?? "session",
       sid,
       { cliHealth: health },
     );
@@ -1249,7 +1246,7 @@ server.registerTool(
   async (args, extra) => {
     const sid = appSessionId(args, extra);
     await loadCodebuddyCredits({ dataDir: DATA_DIR, force: true });
-    const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
+    const snap = await buildAppSnapshot(extra, args.selected_job_id, false, args.scope ?? "session", sid);
     return { content: [{ type: "text", text: "credits refreshed" }], structuredContent: snap };
   }
 );
@@ -1275,7 +1272,7 @@ server.registerTool(
         return textResult(`保存更新设置失败: ${error.message}`, true);
       }
     }
-    const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
+    const snap = await buildAppSnapshot(extra, args.selected_job_id, false, args.scope ?? "session", sid);
     return { ...textResult("ok"), structuredContent: snap };
   }
 );
@@ -1291,6 +1288,7 @@ server.registerTool(
       context_window: CONTEXT_WINDOW_SCHEMA.optional(),
       permission_mode: PERMISSION_MODE_ENUM.optional(),
       permission_ceiling: PERMISSION_MODE_ENUM.optional(),
+      expected_revision: z.number().int().nonnegative().optional(),
       render_markdown: z.boolean().optional(),
       max_wait_seconds: z.number().min(5).max(50).optional(),
       ...APP_SNAPSHOT_SELECTION,
@@ -1305,14 +1303,20 @@ server.registerTool(
         if (args.reasoning_effort !== undefined) next.reasoningEffort = args.reasoning_effort;
         if (args.context_window !== undefined) next.contextWindow = normalizeContextWindowSetting(args.context_window);
         if (args.permission_mode !== undefined) next.permissionMode = args.permission_mode;
-        if (args.permission_ceiling !== undefined) next.permissionCeiling = args.permission_ceiling;
+        if (args.permission_ceiling !== undefined) {
+          if (PERMISSION_MODE_RANK[args.permission_ceiling] > PERMISSION_MODE_RANK[next.permissionCeiling] &&
+              args.expected_revision !== next.revision) {
+            throw new Error("请刷新面板并重新选择权限上限，避免覆盖其他会话的设置");
+          }
+          next.permissionCeiling = args.permission_ceiling;
+        }
         if (args.render_markdown !== undefined) next.renderMarkdown = args.render_markdown;
         if (args.max_wait_seconds !== undefined) next.maxWaitSeconds = args.max_wait_seconds;
       });
     } catch (error) {
       return textResult(`保存设置失败: ${error.message}`, true);
     }
-    const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
+    const snap = await buildAppSnapshot(extra, args.selected_job_id, false, args.scope ?? "session", sid);
     return { content: [{ type: "text", text: "saved" }], structuredContent: snap };
   }
 );
@@ -1332,11 +1336,11 @@ server.registerTool(
   },
   async (args, extra) => {
     const sid = appSessionId(args, extra);
-    const scope = args.scope || (sid ? "session" : "all");
-    if (scope === "session" && !sid) return jobNotFound(args.job_id);
+    const scope = args.scope ?? "session";
+    if (!sid) return jobNotFound(args.job_id);
     const result = abortJob(args.job_id, sid, "用户在侧边栏一键急停", args.whip_count);
     if (!result) return jobNotFound(args.job_id);
-    const snap = await buildAppSnapshot(args.job_id, false, scope, sid);
+    const snap = await buildAppSnapshot(extra, args.job_id, false, scope, sid);
     return { ...textResult(result.message, !result.ok), structuredContent: snap };
   }
 );
@@ -1355,17 +1359,17 @@ server.registerTool(
   },
   async (args, extra) => {
     const sid = appSessionId(args, extra);
-    const scope = args.scope || (sid ? "session" : "all");
+    const scope = args.scope ?? "session";
     let job;
     store.updateJobs((jobs) => {
-      if (scope === "session" && !sid) return;
+      if (!sid) return;
       job = findScopedJob(jobs, args.job_id, sid);
-      if (!job || job.status === "running" || job.worktreePath) return;
+      if (!job || job.batchId || job.status === "running" || job.worktreePath) { job = undefined; return; }
       jobs.splice(jobs.indexOf(job), 1);
       return [];
     });
     if (!job) return jobNotFound(args.job_id);
-    const snap = await buildAppSnapshot(undefined, false, scope, sid);
+    const snap = await buildAppSnapshot(extra, undefined, false, scope, sid);
     return { content: [{ type: "text", text: "deleted" }], structuredContent: snap };
   }
 );
@@ -1374,7 +1378,7 @@ server.registerTool(
   "app_clear_history",
   {
     title: "App Clear History",
-    description: "Clear terminal history for the bound session, or unscoped history in the All History view.",
+    description: "Clear terminal history only for the bound session.",
     inputSchema: {
       scope: SCOPE_ENUM.optional(),
       session_id: SESSION_ID_SCHEMA,
@@ -1383,21 +1387,23 @@ server.registerTool(
   },
   async (args, extra) => {
     const sid = appSessionId(args, extra);
-    const scope = args.scope || (sid ? "session" : "all");
-    if (scope === "all" || sid) {
-      store.updateJobs((jobs) => {
-        const retained = jobs.filter((job) => job.status === "running" || job.worktreePath ||
-          (scope === "session" && (!sid || job.sessionId !== sid)));
-        if (retained.length === jobs.length) return;
-        jobs.splice(0, jobs.length, ...retained);
-        return [];
-      });
-    }
-    const snap = await buildAppSnapshot(undefined, false, scope, sid);
+    const scope = args.scope ?? "session";
+    if (!sid) return textResult("请先选择会话", true);
+    store.updateJobs((jobs) => {
+      const retained = jobs.filter((job) =>
+        job.batchId || job.status === "running" || job.worktreePath || job.sessionId !== sid);
+      if (retained.length === jobs.length) return;
+      jobs.splice(0, jobs.length, ...retained);
+      return [];
+    });
+    const snap = await buildAppSnapshot(extra, undefined, false, scope, sid);
     return { content: [{ type: "text", text: "cleared" }], structuredContent: snap };
   }
 );
 
+const batches = createBatches({store, instance:INSTANCE_ID, startJob, startWhip, abortJob, resolveModelArg,
+  session: (args, extra) => extractSessionId(args.session_id,extra), reconcileIfNeeded});
+batches.register(server);
 const shutdown = () => {
   process.exit(0);
 };
@@ -1425,12 +1431,6 @@ setImmediate(() => {
     } catch (error) {
       process.emitWarning(`Startup turn input sweep failed (${error.code || error.name}).`);
     }
-    void loadCodebuddyCredits({ dataDir: DATA_DIR }).catch(() => {});
-    updateChecker.maybeScheduleCheck();
-    try {
-      const cliHealth = await loadCodebuddyHealth();
-      if (cliHealth.installed) void loadCodebuddyModelCatalog().catch(() => {});
-    } catch {}
   })();
 });
 
